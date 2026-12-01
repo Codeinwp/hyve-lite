@@ -442,11 +442,24 @@ const EVENT_LABELS = {
 		'hyve-lite'
 	),
 	chat_error: __( 'The reply failed with an error', 'hyve-lite' ),
+	kb_empty: __(
+		'The knowledge base was empty — the message was not answered',
+		'hyve-lite'
+	),
 };
 
 const MODE_LABELS = {
 	self_hosted: __( 'Self-hosted', 'hyve-lite' ),
 	connect: __( 'Hyve Connect', 'hyve-lite' ),
+};
+
+const RETRIEVAL_LABELS = {
+	similarity: __( 'Similarity search', 'hyve-lite' ),
+	kb_full_context: __(
+		'Whole knowledge base (it fits the context budget)',
+		'hyve-lite'
+	),
+	kb_empty: __( 'Knowledge base empty', 'hyve-lite' ),
 };
 
 const clampPercent = ( value ) => Math.max( 0, Math.min( 100, value * 100 ) );
@@ -469,6 +482,131 @@ const DebugKey = ( { label, help } ) => (
 		</Tooltip>
 	</span>
 );
+
+const isCount = ( value ) => 'number' === typeof value;
+
+// What each retrieval stage kept (`retrieval_stats`). Null fields are
+// stages that did not run, so they show as such rather than as zero.
+const RetrievalStatsRows = ( { stats } ) => {
+	const vector = isCount( stats.vector_above_floor )
+		? [
+				sprintf(
+					/* translators: %d: vector matches above the similarity threshold. */
+					__( '%d above threshold', 'hyve-lite' ),
+					stats.vector_above_floor
+				),
+				isCount( stats.vector_within_cutoff ) &&
+					sprintf(
+						/* translators: %d: vector matches close enough to the best one. */
+						__( '%d close to the best', 'hyve-lite' ),
+						stats.vector_within_cutoff
+					),
+				isCount( stats.vector_top_score ) &&
+					sprintf(
+						/* translators: 1: best similarity score, 2: minimum score kept. */
+						__( 'best %1$s, cutoff %2$s', 'hyve-lite' ),
+						stats.vector_top_score.toFixed( 2 ),
+						isCount( stats.vector_cutoff )
+							? stats.vector_cutoff.toFixed( 2 )
+							: '–'
+					),
+		  ]
+				.filter( Boolean )
+				.join( ' · ' )
+		: __( 'Not run', 'hyve-lite' );
+
+	const keyword = isCount( stats.keyword_hits )
+		? [
+				isCount( stats.keyword_matching_hits ) &&
+				stats.keyword_matching_hits !== stats.keyword_hits
+					? sprintf(
+							/* translators: 1: chunks the keyword search found, 2: those containing a question term. */
+							_n(
+								'%1$d hit, %2$d with a question term',
+								'%1$d hits, %2$d with a question term',
+								stats.keyword_hits,
+								'hyve-lite'
+							),
+							stats.keyword_hits,
+							stats.keyword_matching_hits
+					  )
+					: sprintf(
+							/* translators: %d: chunks the keyword search found. */
+							_n(
+								'%d hit',
+								'%d hits',
+								stats.keyword_hits,
+								'hyve-lite'
+							),
+							stats.keyword_hits
+					  ),
+				isCount( stats.keyword_term_count ) &&
+					isCount( stats.keyword_matched_terms ) &&
+					sprintf(
+						/* translators: 1: question terms found in the best hit, 2: question terms. */
+						__( '%1$d of %2$d terms in the best hit', 'hyve-lite' ),
+						stats.keyword_matched_terms,
+						stats.keyword_term_count
+					),
+		  ]
+				.filter( Boolean )
+				.join( ' · ' )
+		: __( 'Not run', 'hyve-lite' );
+
+	const used =
+		isCount( stats.used ) &&
+		isCount( stats.scored_used ) &&
+		stats.used !== stats.scored_used
+			? sprintf(
+					/* translators: 1: chunks sent to the model, 2: chunks the search picked. */
+					__( '%1$d sent, %2$d picked by the search', 'hyve-lite' ),
+					stats.used,
+					stats.scored_used
+			  )
+			: isCount( stats.used ) &&
+			  sprintf(
+					/* translators: %d: knowledge base chunks sent to the model. */
+					_n( '%d chunk', '%d chunks', stats.used, 'hyve-lite' ),
+					stats.used
+			  );
+
+	return (
+		<>
+			<div className="hyve-next-debug__row">
+				<DebugKey
+					label={ __( 'Vector search', 'hyve-lite' ) }
+					help={ __(
+						'Knowledge base chunks whose meaning matched the question: how many cleared the similarity threshold, how many scored close enough to the best match to be kept, and the scores. Not run when the question could not be embedded.',
+						'hyve-lite'
+					) }
+				/>
+				<span className="hyve-next-debug__val">{ vector }</span>
+			</div>
+			<div className="hyve-next-debug__row">
+				<DebugKey
+					label={ __( 'Keyword search', 'hyve-lite' ) }
+					help={ __(
+						'Knowledge base chunks containing the question’s words, and how many of the question’s content words the best of them contains. Most words found but no answer usually means retrieval missed; none found usually means the knowledge base lacks the answer. A rewritten follow-up is measured on whichever of the visitor’s message and its rewrite the hits cover better. Words are matched as written, so a question in a different language from the knowledge base finds none even when the answer is there.',
+						'hyve-lite'
+					) }
+				/>
+				<span className="hyve-next-debug__val">{ keyword }</span>
+			</div>
+			{ used && (
+				<div className="hyve-next-debug__row">
+					<DebugKey
+						label={ __( 'Context', 'hyve-lite' ) }
+						help={ __(
+							'Knowledge base chunks sent to the model with the question, within the context budget.',
+							'hyve-lite'
+						) }
+					/>
+					<span className="hyve-next-debug__val">{ used }</span>
+				</div>
+			) }
+		</>
+	);
+};
 
 // Trace for a bot reply (what retrieval matched and why): folded into the
 // timestamp line ("12:31 pm · Not answered · 9 sources · Show trace") so
@@ -551,6 +689,28 @@ const MessageDebug = ( { debug, time } ) => {
 							</span>
 						</div>
 					) }
+
+					{ RETRIEVAL_LABELS[ debug.retrieval ] && (
+						<div className="hyve-next-debug__row">
+							<DebugKey
+								label={ __( 'Retrieval', 'hyve-lite' ) }
+								help={ __(
+									'How the context was chosen: the scored similarity search, or the whole knowledge base when it is small enough to fit the context budget.',
+									'hyve-lite'
+								) }
+							/>
+							<span className="hyve-next-debug__val">
+								{ RETRIEVAL_LABELS[ debug.retrieval ] }
+							</span>
+						</div>
+					) }
+
+					{ debug.retrieval_stats &&
+						'object' === typeof debug.retrieval_stats && (
+							<RetrievalStatsRows
+								stats={ debug.retrieval_stats }
+							/>
+						) }
 
 					{ Boolean( debug.model ) && (
 						<div className="hyve-next-debug__row">
@@ -745,7 +905,7 @@ const MessageDebug = ( { debug, time } ) => {
 						<DebugKey
 							label={ __( 'Sources', 'hyve-lite' ) }
 							help={ __(
-								'Knowledge base content sent to the model as context, with how closely each piece matched the question (0–1). Hover a title for its size in tokens. The best-scoring sources may also be shown to the visitor as source links.',
+								'Knowledge base content sent to the model as context, with how closely each piece matched the question (0–1) and, when the keyword search also found it, "keyword" with its rank score; a keyword-only hit shows just the keyword score. Hover a title for its size in tokens. The best-scoring sources may also be shown to the visitor as source links.',
 								'hyve-lite'
 							) }
 						/>
@@ -755,6 +915,13 @@ const MessageDebug = ( { debug, time } ) => {
 									const score =
 										'number' === typeof source.score
 											? source.score
+											: null;
+									// Rank score from the keyword search, shown
+									// beside the similarity score when both
+									// passes found the chunk.
+									const lexical =
+										'number' === typeof source.lexical
+											? source.lexical
 											: null;
 									const dropped = false === source.included;
 									const droppedClass = dropped
@@ -818,9 +985,23 @@ const MessageDebug = ( { debug, time } ) => {
 											<span
 												className={ `hyve-next-debug__score${ droppedClass }` }
 											>
-												{ null !== score
-													? score.toFixed( 2 )
-													: '—' }
+												{ null !== score &&
+													score.toFixed( 2 ) }
+												{ null !== score &&
+													null !== lexical &&
+													' · ' }
+												{ null !== lexical &&
+													sprintf(
+														/* translators: %s: the keyword search's rank score. */
+														__(
+															'keyword %s',
+															'hyve-lite'
+														),
+														lexical.toFixed( 2 )
+													) }
+												{ null === score &&
+													null === lexical &&
+													'—' }
 											</span>
 										</Fragment>
 									);
@@ -868,11 +1049,22 @@ const MessageDebug = ( { debug, time } ) => {
 					{ Boolean( debug.query ) && (
 						<div className="hyve-next-debug__row">
 							<DebugKey
-								label={ __( 'Query', 'hyve-lite' ) }
-								help={ __(
-									'The exact text used to search the knowledge base: the question blended with recent turns of the conversation, so follow-ups keep their topic.',
-									'hyve-lite'
-								) }
+								label={
+									debug.query_rewritten
+										? __( 'Query (rewritten)', 'hyve-lite' )
+										: __( 'Query', 'hyve-lite' )
+								}
+								help={
+									debug.query_rewritten
+										? __(
+												'The exact text used to search the knowledge base. The message leaned on the conversation, so a small model rewrote it into a standalone question first.',
+												'hyve-lite'
+										  )
+										: __(
+												'The exact text used to search the knowledge base.',
+												'hyve-lite'
+										  )
+								}
 							/>
 							<pre className="hyve-next-debug__query">
 								{ debug.query }
