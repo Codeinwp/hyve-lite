@@ -2452,6 +2452,38 @@ class API extends BaseAPI {
 	}
 
 	/**
+	 * Diagnostic coverage of the version of the question the hits cover best:
+	 * a rewritten follow-up is judged on the message or its rewrite, not both
+	 * at once. Each version is measured on its first 2,000 characters (one
+	 * pattern per word, so a huge message stays cheap), with accents folded
+	 * by the default locale. Ties go to the earlier version. Mirrors the
+	 * platform's KeywordCoverage::best().
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param array<int, array{key: string, title: string, content: string}> $candidates Keyword candidates.
+	 * @param string[]                                                       $questions  Versions of the question, the visitor's message first.
+	 *
+	 * @return KeywordCoverage The best-covered version's coverage.
+	 */
+	public static function best_keyword_coverage( array $candidates, array $questions ): array {
+		$best = null;
+
+		foreach ( array_unique( array_filter( array_map( 'trim', $questions ), static fn( string $question ): bool => '' !== $question ) ) as $question ) {
+			$coverage = self::keyword_coverage( $candidates, mb_substr( $question, 0, 2000 ), 'en_US', true );
+
+			if ( null === $best || ( 0 === $best['terms'] && $coverage['terms'] > 0 ) || ( $coverage['terms'] > 0 && self::coverage_ratio( $coverage ) > self::coverage_ratio( $best ) ) ) {
+				$best = $coverage;
+			}
+		}
+
+		return $best ?? [
+			'terms'   => 0,
+			'matches' => [],
+		];
+	}
+
+	/**
 	 * The best candidate's share of the query's terms, 0–1.
 	 *
 	 * @since 2.1.0
@@ -2574,10 +2606,11 @@ class API extends BaseAPI {
 	 * @param float             $similarity_score_threshold Cosine similarity score.
 	 * @param int               $tokens_threshold Tokens threshold for final data.
 	 * @param string            $query Optional. The visitor's question, for the keyword search. Default ''.
+	 * @param string[]          $questions Optional. The versions of the question keyword coverage picks the best of (the message and its rewrite). Default the query.
 	 *
 	 * @return string The matched chunks, or the whole knowledge base when it fits the token budget.
 	 */
-	public function search_knowledge_base( $message_vector, $similarity_score_threshold = 0.25, $tokens_threshold = 2000, $query = '' ) {
+	public function search_knowledge_base( $message_vector, $similarity_score_threshold = 0.25, $tokens_threshold = 2000, $query = '', $questions = [] ) {
 		$this->source_post_ids = [];
 		$this->retrieval_trace = [];
 		$this->chunk_scores    = [];
@@ -2624,12 +2657,11 @@ class API extends BaseAPI {
 		// A failed keyword query was not measured; retrieval goes on without it.
 		$keyword_ran = '' !== $query && null !== $lexical;
 		$lexical     = $lexical ?? [];
-		// The stats use the diagnostic's rules on the stored slice of the
-		// query (one pattern per word, so a huge message stays cheap) and
-		// fold accents by the default locale, as the platform does; source
-		// links keep the search's rules and the site's folding.
+		// The stats use the diagnostic's rules on the better-covered version
+		// of the question, as the platform does; source links keep the
+		// search's rules and the site's folding.
 		$keyword_query = mb_substr( $query, 0, 2000 );
-		$coverage      = $keyword_ran ? self::keyword_coverage( $lexical, $keyword_query, 'en_US', true ) : null;
+		$coverage      = $keyword_ran ? self::best_keyword_coverage( $lexical, empty( $questions ) ? [ $query ] : $questions ) : null;
 		$matches       = null === $coverage ? [] : $coverage['matches'];
 		$link_matches  = '' !== $query ? self::keyword_coverage( $lexical, $query )['matches'] : [];
 
@@ -3610,7 +3642,12 @@ class API extends BaseAPI {
 		// first in the keyword pass so an exact term still matches.
 		$keyword_query = 0 === strpos( $retrieval_query, $message ) ? $retrieval_query : $message . "\n" . $retrieval_query;
 
-		$article_context = $this->search_knowledge_base( $message_vector, $similarity_score_threshold, 2000, $keyword_query );
+		// Coverage judges the message and the rewrite apart (a long message's
+		// retrieval text is the message followed by the rewrite).
+		$rewrite   = 0 === strpos( $retrieval_query, $message . "\n" ) ? substr( $retrieval_query, strlen( $message ) + 1 ) : $retrieval_query;
+		$questions = [ $message, $rewrite ];
+
+		$article_context = $this->search_knowledge_base( $message_vector, $similarity_score_threshold, 2000, $keyword_query, $questions );
 
 		if ( $page ) {
 			$article_context .= Page_Context::instance()->context_block( $page, $article_context );

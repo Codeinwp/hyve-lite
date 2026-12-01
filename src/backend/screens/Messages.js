@@ -586,7 +586,7 @@ const RetrievalStatsRows = ( { stats } ) => {
 				<DebugKey
 					label={ __( 'Keyword search', 'hyve-lite' ) }
 					help={ __(
-						'Knowledge base chunks containing the question’s words, and how many of the question’s content words the best of them contains. Most words found but no answer usually means retrieval missed; none found usually means the knowledge base lacks the answer. Words are matched as written, so a question in a different language from the knowledge base finds none even when the answer is there.',
+						'Knowledge base chunks containing the question’s words, and how many of the question’s content words the best of them contains. Most words found but no answer usually means retrieval missed; none found usually means the knowledge base lacks the answer. A rewritten follow-up is measured on whichever of the visitor’s message and its rewrite the hits cover better. Words are matched as written, so a question in a different language from the knowledge base finds none even when the answer is there.',
 						'hyve-lite'
 					) }
 				/>

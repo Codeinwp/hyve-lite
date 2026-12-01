@@ -527,6 +527,13 @@ class RetrievalTest extends WP_UnitTestCase {
 		$this->assertTrue( $debug['query_rewritten'] );
 		$this->assertSame( 'similarity', $debug['retrieval'] );
 		$this->assertSame( [ 4242 ], array_map( 'intval', API::instance()->get_last_retrieval()['sources'] ) );
+
+		// Both versions are searched; coverage is judged on the better one alone.
+		$stats = $debug['retrieval_stats'];
+		$this->assertSame( "Is Morpheus8 offered there too?\nCan visitors book that alongside the pickleball lessons?", $stats['keyword_query'] );
+		$this->assertSame( 2, $stats['keyword_term_count'] );
+		$this->assertSame( 1, $stats['keyword_matched_terms'] );
+		$this->assertSame( 0.5, $stats['keyword_coverage'] );
 	}
 
 	/**

@@ -558,7 +558,7 @@ class RetrievalStatsTest extends WP_UnitTestCase {
 			];
 		}
 
-		$coverage = API::keyword_coverage( $candidates, $fixture['query'], 'en_US', true );
+		$coverage = API::best_keyword_coverage( $candidates, $fixture['questions'] ?? [ $fixture['query'] ] );
 		$matched  = empty( $coverage['matches'] ) ? 0 : max( $coverage['matches'] );
 
 		$this->assertSame( $fixture['term_count'], $coverage['terms'] );

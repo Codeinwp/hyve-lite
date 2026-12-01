@@ -1,6 +1,6 @@
 {
 	"version": 1,
-	"description": "Keyword coverage parity cases for retrieval_stats (Codeinwp/hyve#330), shared with the Hyve Connect platform: both implementations must produce the same term_count, matched, coverage and matching_hits for every case. term_count is the number of diagnostic patterns built from the query's content words: every word of three or more characters, with no cap, minus common English words that carry no topic (the index's stopwords, pronouns, auxiliaries and question scaffolding such as 'tell' and 'know'); matched is the most patterns one candidate's title + ' ' + content matches (0 with no candidates); coverage is matched / term_count rounded to 4 places, null when term_count is 0; matching_hits is how many candidates match at least one pattern. In retrieval_stats a term_count of 0 is recorded as null for all four fields. Accents fold by WordPress's default (en_US) rules whatever the site's locale, after NFC normalization (WordPress only normalizes when PHP's intl normalizer is available; without it, decomposed non-Latin marks stay decomposed in Lite).",
+	"description": "Keyword coverage parity cases for retrieval_stats (Codeinwp/hyve#330), shared with the Hyve Connect platform: both implementations must produce the same term_count, matched, coverage and matching_hits for every case. term_count is the number of diagnostic patterns built from the query's content words: every word of three or more characters, with no cap, minus common English words that carry no topic (the index's stopwords, pronouns, auxiliaries and question scaffolding such as 'tell' and 'know'); matched is the most patterns one candidate's title + ' ' + content matches (0 with no candidates); coverage is matched / term_count rounded to 4 places, null when term_count is 0; matching_hits is how many candidates match at least one pattern. A case with 'questions' instead of 'query' lists the versions of a rewritten question (the message, then its rewrite): all four fields come from the version with the highest coverage, the earlier one on a tie, and a version with no terms is used only when no version has any. In retrieval_stats a term_count of 0 is recorded as null for all four fields. Accents fold by WordPress's default (en_US) rules whatever the site's locale, after NFC normalization (WordPress only normalizes when PHP's intl normalizer is available; without it, decomposed non-Latin marks stay decomposed in Lite).",
 	"cases": [
 		{
 			"name": "every term in one candidate",
@@ -222,6 +222,74 @@
 			"matched": 10,
 			"coverage": 0.8333,
 			"matching_hits": 1
+		},
+		{
+			"name": "a rewritten follow-up keeps the message when it is covered better",
+			"questions": [
+				"And what about refunds for an unused item?",
+				"What are the refund options for an unused item?"
+			],
+			"candidates": [
+				{
+					"title": "Returns",
+					"content": "Refunds are issued for any unused item within 30 days."
+				}
+			],
+			"term_count": 3,
+			"matched": 3,
+			"coverage": 1.0,
+			"matching_hits": 1
+		},
+		{
+			"name": "a rewritten follow-up uses the rewrite when it is covered better",
+			"questions": [
+				"And for the other one?",
+				"What does the Silextra enterprise plan cost?"
+			],
+			"candidates": [
+				{
+					"title": "Plans",
+					"content": "The Silextra enterprise plan costs 73 euros a month."
+				}
+			],
+			"term_count": 4,
+			"matched": 4,
+			"coverage": 1.0,
+			"matching_hits": 1
+		},
+		{
+			"name": "a rewrite in another language does not dilute the message",
+			"questions": [
+				"Brackenford store opening hours on Sundays",
+				"¿Cuál es el horario de apertura de la tienda Brackenford los domingos?"
+			],
+			"candidates": [
+				{
+					"title": "Store",
+					"content": "The Brackenford store opening hours: Sundays closed."
+				}
+			],
+			"term_count": 5,
+			"matched": 5,
+			"coverage": 1.0,
+			"matching_hits": 1
+		},
+		{
+			"name": "a version with no content words gives way to one with terms",
+			"questions": [
+				"And that?",
+				"Silextra pricing"
+			],
+			"candidates": [
+				{
+					"title": "Other",
+					"content": "Unrelated text."
+				}
+			],
+			"term_count": 2,
+			"matched": 0,
+			"coverage": 0.0,
+			"matching_hits": 0
 		}
 	]
 }
