@@ -1,3 +1,28 @@
+##### [Version 2.0.5](https://github.com/Codeinwp/hyve-lite/compare/v2.0.4...v2.0.5) (2026-12-01)
+
+- Added search details to each replys trace in Hyve → Messages, showing whether the knowledge base lacked the answer or the search missed it.
+- Fixed Knowledge Base posts failing to add on hosts with URL fopen disabled.
+- Fixed the chatbot missing phone numbers and emails shown only as links.
+- Fixed the chatbot finding knowledge base answers by exact words.
+- Fixed chat losing knowledge while Qdrant migration runs or fails.
+- Fixed the chatbot resolving tomorrow and events to the correct date.
+- Fixed chat errors on sites using retired OpenAI models.
+- Fixed large Knowledge Base imports failing on OpenAI rate limits.
+- Fixed follow-up questions searching old chat history instead of the new question.
+- Fixed WPBakery Raw HTML pages syncing as encoded text.
+- Fixed empty and small knowledge bases giving unhelpful or missed answers.
+- Fixed the broken Hyve logo on the About page.
+- Fixed Hyve admin screens showing blank on WordPress 6.8 and older.
+- Fixed disconnecting Hyve Connect saving the OpenAI key unencrypted.
+- Fixed long self-hosted chats failing after reaching the context window.
+- Fixed chat and lead forms failing for visitors on cached pages.
+- Fixed the dashboard showing an empty knowledge base when Hyve Connect is unreachable.
+- Fixed the Chat Appearance screen crashing on WordPress 6.8 with a custom chat icon.
+- Fixed comparison signs such as a < b disappearing from chat replies.
+- Improved chat reply safety: replies now keep only the formatting WordPress allows in posts.
+- Updated the documentation links to the current Hyve docs.
+- Updated dependencies
+
 ##### [Version 2.0.4](https://github.com/Codeinwp/hyve-lite/compare/v2.0.3...v2.0.4) (2026-10-22)
 
 - Added AI agent support: let AI assistants read and change your Hyve settings [PRO]
