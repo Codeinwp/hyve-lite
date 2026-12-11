@@ -205,6 +205,8 @@ class Stream {
 		$source_post_ids = isset( $job['source_post_ids'] ) ? $job['source_post_ids'] : [];
 		$page            = isset( $job['page'] ) && is_array( $job['page'] ) ? $job['page'] : null;
 		$debug           = isset( $job['debug'] ) && is_array( $job['debug'] ) ? $job['debug'] : [];
+		// The turn the widget's poll fallback may claim; '' for a job queued before turns were claimed.
+		$turn = ! empty( $job['turn'] ) ? $token : '';
 
 		Main::add_labels_to_default_settings();
 		$settings        = Main::get_settings();
@@ -213,7 +215,7 @@ class Stream {
 		$this->open_stream();
 
 		if ( Hyve_Connect::is_active() ) {
-			$this->stream_connect( $message, $thread_id, $record_id, $is_test, $settings, $default_message, $page, $debug );
+			$this->stream_connect( $turn, $message, $thread_id, $record_id, $is_test, $settings, $default_message, $page, $debug );
 			exit;
 		}
 
@@ -260,10 +262,8 @@ class Stream {
 			$result = OpenAI::instance()->stream_response( $items, $thread_id, $on_delta );
 
 			if ( is_wp_error( $result ) ) {
-				// The user message is only recorded when a reply lands, so a
-				// failed stream must record the turn itself: the message plus
-				// an error event, never a bot bubble.
-				API::instance()->record_chat_failure( $thread_id, $record_id, $message, $is_test, (string) $result->get_error_code(), $result->get_error_message() );
+				// Nothing is recorded: the widget falls back to polling on an
+				// error event, and that turn records the message once.
 				$this->send_event( 'error', [ 'message' => $result->get_error_message() ] );
 				exit;
 			}
@@ -319,12 +319,10 @@ class Stream {
 			remove_filter( 'hyve_create_response_params', [ OpenAI::class, 'suppress_tools' ], 100 );
 		}
 
-		// Best-effort guard: if the client already disconnected (it timed out on a
-		// buffering host and fell back to polling), skip recording so the fallback
-		// records the turn instead. connection_aborted() is only refreshed on a
-		// write to the socket, so a short reply fully buffered from the client can
-		// still slip through and be recorded by both paths - a narrow, accepted
-		// edge bounded by the client's 24h "streaming unsupported" cache.
+		// The client already disconnected (it timed out on a buffering host and
+		// fell back to polling): the fallback records the turn. Only a hint, as
+		// connection_aborted() is refreshed on socket writes; the turn claim
+		// below is what keeps the turn recorded once.
 		if ( function_exists( 'connection_aborted' ) && connection_aborted() ) {
 			exit;
 		}
@@ -370,8 +368,11 @@ class Stream {
 		// Record the turn once, now that the reply has landed: the user message
 		// (hyve_chat_request) then the reply (hyve_chat_response), preserving the
 		// poll flow's contract so logging and analytics are unaffected. Test chats
-		// from the admin live preview are never recorded.
-		if ( ! $is_test ) {
+		// from the admin live preview are never recorded, and a turn the widget's
+		// poll fallback claimed first is recorded there.
+		$owns = API::claim_stream_turn( $turn, $thread_id );
+
+		if ( ! $is_test && $owns ) {
 			$record_id = apply_filters( 'hyve_chat_request', $thread_id, $record_id, $message );
 		}
 
@@ -430,8 +431,12 @@ class Stream {
 
 		$payload['debug'] = API::finalize_chat_debug( $debug, $extra, $payload );
 
-		if ( ! $is_test ) {
-			do_action( 'hyve_chat_response', $result['id'], $thread_id, $message, $record_id, $payload, $final );
+		if ( $owns ) {
+			if ( ! $is_test ) {
+				do_action( 'hyve_chat_response', $result['id'], $thread_id, $message, $record_id, $payload, $final );
+			}
+
+			API::keep_stream_reply( $turn, $data );
 		}
 
 		$this->send_event( 'done', $data );
@@ -447,6 +452,7 @@ class Stream {
 	 * from which the plugin assembles the final reply, owning presentation
 	 * (default_message on unanswered, source links) exactly as self-hosted.
 	 *
+	 * @param string                    $token           Stream turn token ('' when the job predates turn claims).
 	 * @param string                    $message         Visitor message.
 	 * @param string                    $thread_id       Thread id (empty starts a conversation).
 	 * @param int|null                  $record_id       Existing conversation record.
@@ -458,7 +464,7 @@ class Stream {
 	 *
 	 * @return void
 	 */
-	private function stream_connect( $message, $thread_id, $record_id, $is_test, $settings, $default_message, $page = null, $debug = [] ) {
+	private function stream_connect( $token, $message, $thread_id, $record_id, $is_test, $settings, $default_message, $page = null, $debug = [] ) {
 		$sources = [];
 
 		$on_event = function ( $event, $data ) use ( &$sources ) {
@@ -486,22 +492,15 @@ class Stream {
 		$result = Hyve_Connect::instance()->stream_chat( $payload, $on_event );
 
 		if ( is_wp_error( $result ) ) {
-			API::instance()->record_chat_failure( $thread_id, $record_id, $message, $is_test, (string) $result->get_error_code(), $result->get_error_message() );
-
 			$error_code = $result->get_error_code();
 
 			// An empty/purged KB is visitor-facing parity with self-hosted: show
 			// the site's default_message rather than an error.
 			if ( is_string( $error_code ) && false !== strpos( $error_code, 'kb_unavailable' ) ) {
-				$this->send_event(
-					'done',
-					[
-						'success'   => false,
-						'message'   => esc_html( $default_message ),
-						'record_id' => $record_id ? $record_id : null,
-					]
-				);
+				$this->finish_failed_turn( $token, $thread_id, $record_id, $message, $is_test, (string) $error_code, $result->get_error_message(), esc_html( $default_message ) );
 			} else {
+				// Nothing is recorded: the widget falls back to polling on an
+				// error event, and that turn records the message once.
 				$this->send_event( 'error', [ 'message' => Hyve_Connect::visitor_message() ] );
 			}
 
@@ -510,17 +509,7 @@ class Stream {
 
 		// The platform found nothing to answer from (the local count was stale).
 		if ( API::connect_kb_empty( $result ) ) {
-			API::instance()->record_chat_failure( $thread_id, $record_id, $message, $is_test, 'kb_empty' );
-
-			$this->send_event(
-				'done',
-				[
-					'success'   => false,
-					'message'   => esc_html( $default_message ),
-					'code'      => 'kb_empty',
-					'record_id' => $record_id ? $record_id : null,
-				]
-			);
+			$this->finish_failed_turn( $token, $thread_id, $record_id, $message, $is_test, 'kb_empty', '', esc_html( $default_message ) );
 
 			return;
 		}
@@ -550,7 +539,9 @@ class Stream {
 			}
 		}
 
-		if ( ! $is_test ) {
+		$owns = API::claim_stream_turn( $token, $thread );
+
+		if ( ! $is_test && $owns ) {
 			$record_id = apply_filters( 'hyve_chat_request', $thread, $record_id, $message );
 		}
 
@@ -591,10 +582,48 @@ class Stream {
 			$payload
 		);
 
-		if ( ! $is_test ) {
-			API::cache_question_vector( $message, isset( $result['question_embedding'] ) ? $result['question_embedding'] : null );
+		if ( $owns ) {
+			if ( ! $is_test ) {
+				API::cache_question_vector( $message, isset( $result['question_embedding'] ) ? $result['question_embedding'] : null );
 
-			do_action( 'hyve_chat_response', $thread, $thread, $message, $record_id, $payload, $final );
+				do_action( 'hyve_chat_response', $thread, $thread, $message, $record_id, $payload, $final );
+			}
+
+			API::keep_stream_reply( $token, $data );
+		}
+
+		$this->send_event( 'done', $data );
+	}
+
+	/**
+	 * Close a streamed turn that ends with the site's fallback message instead
+	 * of a reply: record the failure once and send it as the reply.
+	 *
+	 * @param string   $token     Stream turn token.
+	 * @param string   $thread_id Thread id.
+	 * @param int|null $record_id Existing conversation record.
+	 * @param string   $message   Visitor message.
+	 * @param bool     $is_test   Admin live-preview chat (not recorded).
+	 * @param string   $code      The failure code.
+	 * @param string   $detail    The failure detail.
+	 * @param string   $fallback  The escaped fallback message shown instead.
+	 *
+	 * @return void
+	 */
+	private function finish_failed_turn( $token, $thread_id, $record_id, $message, $is_test, $code, $detail, $fallback ) {
+		$data = [
+			'success'   => false,
+			'message'   => $fallback,
+			'record_id' => $record_id ? $record_id : null,
+		];
+
+		if ( 'kb_empty' === $code ) {
+			$data['code'] = 'kb_empty';
+		}
+
+		if ( API::claim_stream_turn( $token, $thread_id ) ) {
+			API::instance()->record_chat_failure( $thread_id, $record_id, $message, $is_test, $code, $detail );
+			API::keep_stream_reply( $token, $data );
 		}
 
 		$this->send_event( 'done', $data );

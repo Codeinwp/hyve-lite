@@ -126,6 +126,7 @@ class App {
 		this.threadID = null;
 		this.runID = null;
 		this.recordID = null;
+		this.streamToken = null;
 		this.isMenuOpen = false;
 		this.isInline = false;
 		this.teaserTimeout = null;
@@ -401,6 +402,21 @@ class App {
 			this.removeMessage( this.runID );
 
 			if ( 'completed' === response.status ) {
+				// A stream's reply served to this fallback names the turn's thread.
+				if (
+					response.thread_id &&
+					response.thread_id !== this.threadID
+				) {
+					this.setThreadID( response.thread_id );
+				}
+
+				if (
+					undefined !== response.record_id &&
+					response.record_id !== this.recordID
+				) {
+					this.setRecordID( response.record_id );
+				}
+
 				// Rich display (product results / choices), mirroring the stream
 				// flow, rendered under the reply and stored with it for history.
 				this.add(
@@ -431,6 +447,7 @@ class App {
 	async sendRequest( message ) {
 		this.setLoading( true );
 		this.addPreloaderMessage( 'hyve-preloader' );
+		this.streamToken = null;
 
 		// Try real streaming first; fall back to the poll flow when the host
 		// buffers the response or streaming isn't available.
@@ -587,6 +604,8 @@ class App {
 			}
 
 			token = setup.stream_token;
+			// Sent with a poll fallback, so the turn is recorded once.
+			this.streamToken = token;
 
 			if ( setup.thread_id && setup.thread_id !== this.threadID ) {
 				this.setThreadID( setup.thread_id );
@@ -876,6 +895,9 @@ class App {
 						? { record_id: this.recordID }
 						: {} ),
 					...( this.isPreview() ? { is_test: true } : {} ),
+					...( this.streamToken
+						? { stream_token: this.streamToken }
+						: {} ),
 					...this.getPageContext(),
 				},
 			} );

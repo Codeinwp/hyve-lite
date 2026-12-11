@@ -1,0 +1,402 @@
+<?php
+/**
+ * Test_Chat_Stream_Fallback class.
+ *
+ * @package Codeinwp/HyveLite
+ */
+
+use ThemeIsle\HyveLite\API;
+use ThemeIsle\HyveLite\DB_Table;
+use ThemeIsle\HyveLite\Hyve_Connect;
+use ThemeIsle\HyveLite\Main;
+use ThemeIsle\HyveLite\OpenAI;
+use ThemeIsle\HyveLite\Stream;
+use ThemeIsle\HyveLite\Threads;
+
+/**
+ * Class Test_Chat_Stream_Fallback.
+ *
+ * When the widget gives up on a stream and falls back to polling, the turn is
+ * still recorded once: by the stream when it claims the turn first, and then
+ * the fallback serves its reply; otherwise by the fallback.
+ */
+class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
+
+	/**
+	 * Outbound request URLs.
+	 *
+	 * @var array<int, string>
+	 */
+	private $requests = [];
+
+	/**
+	 * Self-hosted mode, an anonymous visitor, a one-chunk knowledge base and a faked OpenAI.
+	 */
+	public function set_up() {
+		parent::set_up();
+
+		wp_set_current_user( 0 );
+
+		DB_Table::instance()->create_table();
+		DB_Table::instance()->insert(
+			[
+				'post_id'      => 1,
+				'post_title'   => 'Refunds',
+				'post_content' => 'Refunds are issued within 14 days.',
+				'embeddings'   => wp_json_encode( [ 0.7, 0.8, 0.9 ] ),
+				'token_count'  => 10,
+				'post_status'  => 'processed',
+			]
+		);
+
+		update_option(
+			'hyve_settings',
+			[
+				'ai_mode' => Hyve_Connect::MODE_SELF,
+				'api_key' => 'sk-test',
+			]
+		);
+
+		$this->reset_openai();
+
+		add_filter( 'hyve_chat_rate_limits', '__return_empty_array' );
+		add_filter( 'pre_http_request', [ $this, 'fake_openai' ], 10, 3 );
+	}
+
+	/**
+	 * Drop the fakes and the cached OpenAI client.
+	 */
+	public function tear_down() {
+		remove_all_filters( 'pre_http_request' );
+		$this->reset_openai();
+
+		parent::tear_down();
+	}
+
+	/**
+	 * Drop the cached OpenAI client, so the next call reads the settings.
+	 */
+	private function reset_openai(): void {
+		$instance = new ReflectionProperty( OpenAI::class, 'instance' );
+		$instance->setAccessible( true );
+		$instance->setValue( null, null );
+	}
+
+	/**
+	 * Answer OpenAI requests and record each URL.
+	 *
+	 * @param mixed                $pre  Short-circuit value.
+	 * @param array<string, mixed> $args Request args.
+	 * @param string               $url  Request URL.
+	 *
+	 * @return array<string, mixed>
+	 */
+	public function fake_openai( $pre, $args, $url ) {
+		$this->requests[] = $url;
+
+		if ( false !== strpos( $url, '/moderations' ) ) {
+			$body = [ 'results' => [ [ 'flagged' => false ] ] ];
+		} elseif ( false !== strpos( $url, '/embeddings' ) ) {
+			$body = [ 'data' => [ [ 'embedding' => [ 0.7, 0.8, 0.9 ] ] ] ];
+		} elseif ( false !== strpos( $url, '/conversations' ) ) {
+			$body = [ 'id' => 'conv_visitor' ];
+		} else {
+			$body = [
+				'id'     => 'resp_run1',
+				'status' => 'queued',
+			];
+		}
+
+		return [
+			'response' => [ 'code' => 200 ],
+			'body'     => wp_json_encode( $body ),
+		];
+	}
+
+	/**
+	 * Dispatch a chat request as the visitor.
+	 *
+	 * @param string               $method GET or POST.
+	 * @param array<string, mixed> $params Request params.
+	 *
+	 * @return \WP_REST_Response
+	 */
+	private function chat( $method, $params ) {
+		$request = new WP_REST_Request( $method, '/hyve/v1/chat' );
+		$request->set_header( 'x_wp_nonce', wp_create_nonce( 'wp_rest' ) );
+
+		foreach ( $params as $key => $value ) {
+			$request->set_param( $key, $value );
+		}
+
+		return rest_do_request( $request );
+	}
+
+	/**
+	 * Start a streamed turn and return its token.
+	 *
+	 * @return string
+	 */
+	private function start_stream() {
+		$token = $this->chat(
+			'POST',
+			[
+				'message' => 'How long do refunds take?',
+				'mode'    => 'stream',
+			]
+		)->get_data()['stream_token'];
+
+		$this->requests = [];
+
+		return $token;
+	}
+
+	/**
+	 * The widget's fallback after giving up on the stream.
+	 *
+	 * @param string $token The stream token.
+	 *
+	 * @return array<string, mixed>
+	 */
+	private function fall_back( $token ) {
+		return $this->chat(
+			'POST',
+			[
+				'message'      => 'How long do refunds take?',
+				'thread_id'    => 'conv_visitor',
+				'stream_token' => $token,
+			]
+		)->get_data();
+	}
+
+	/**
+	 * Poll a run.
+	 *
+	 * @param string $run_id The run id.
+	 *
+	 * @return array<string, mixed>
+	 */
+	private function poll( $run_id ) {
+		return $this->chat(
+			'GET',
+			[
+				'run_id'    => $run_id,
+				'thread_id' => 'conv_visitor',
+				'record_id' => 0,
+			]
+		)->get_data();
+	}
+
+	/**
+	 * The reply the stream sent and kept.
+	 *
+	 * @return array<string, mixed>
+	 */
+	private function stream_reply() {
+		return [
+			'success'   => true,
+			'message'   => '<p>Refunds take 14 days.</p>',
+			'record_id' => 41,
+			'thread_id' => 'conv_visitor',
+		];
+	}
+
+	/**
+	 * A stream that recorded the turn first: the fallback answers with the
+	 * stream's reply, once, with no new run, recording or hook.
+	 */
+	public function test_fallback_serves_the_reply_of_a_stream_that_recorded_the_turn() {
+		$token = $this->start_stream();
+
+		$this->assertTrue( API::claim_stream_turn( $token, 'conv_visitor' ) );
+		API::keep_stream_reply( $token, $this->stream_reply() );
+
+		$requests  = did_filter( 'hyve_chat_request' );
+		$responses = did_action( 'hyve_chat_response' );
+
+		$sent = $this->fall_back( $token );
+
+		$this->assertSame( $token, $sent['query_run'] );
+		$this->assertSame( 'conv_visitor', $sent['thread_id'] );
+
+		$reply = $this->poll( $token );
+
+		$this->assertSame( 'completed', $reply['status'] );
+		$this->assertSame( '<p>Refunds take 14 days.</p>', $reply['message'] );
+		$this->assertSame( 41, $reply['record_id'] );
+
+		$this->assertArrayHasKey( 'error', $this->poll( $token ) );
+		$this->assertSame( [], $this->requests );
+		$this->assertSame( $requests, did_filter( 'hyve_chat_request' ) );
+		$this->assertSame( $responses, did_action( 'hyve_chat_response' ) );
+		$this->assertSame( 0, (int) Threads::get_thread_count() );
+	}
+
+	/**
+	 * A fallback that arrives while the stream is still recording waits for its reply.
+	 */
+	public function test_fallback_waits_for_a_stream_that_is_recording() {
+		$token = $this->start_stream();
+
+		$this->assertTrue( API::claim_stream_turn( $token, 'conv_visitor' ) );
+
+		$this->assertSame( $token, $this->fall_back( $token )['query_run'] );
+		$this->assertSame( [ 'status' => 'in_progress' ], $this->poll( $token ) );
+
+		API::keep_stream_reply( $token, $this->stream_reply() );
+
+		$this->assertSame( 'completed', $this->poll( $token )['status'] );
+	}
+
+	/**
+	 * A fallback that claims the turn first answers and records it, and the
+	 * stream then records nothing.
+	 */
+	public function test_fallback_that_claims_first_owns_the_turn() {
+		$token = $this->start_stream();
+
+		$sent = $this->fall_back( $token );
+
+		$this->assertSame( 'resp_run1', $sent['query_run'] );
+		$this->assertNotEmpty( $sent['record_id'] );
+		$this->assertFalse( API::claim_stream_turn( $token, 'conv_visitor' ) );
+		$this->assertFalse( get_transient( 'hyve_stream_reply_' . $token ) );
+	}
+
+	/**
+	 * A token the site never issued, or one whose stream failed without
+	 * recording, gets a normal answer.
+	 */
+	public function test_fallback_with_an_unclaimed_or_unknown_token_answers_normally() {
+		$this->assertSame( 'resp_run1', $this->fall_back( 'UnknownToken000000000000' )['query_run'] );
+		$this->assertSame( 'resp_run1', $this->fall_back( $this->start_stream() )['query_run'] );
+	}
+
+	/**
+	 * A stream token must have a token's shape.
+	 */
+	public function test_stream_token_shape() {
+		$response = $this->chat(
+			'POST',
+			[
+				'message'      => 'Hi',
+				'stream_token' => '../x',
+			]
+		);
+
+		$this->assertSame( 400, $response->get_status() );
+		$this->assertSame( [], $this->requests );
+	}
+
+	/**
+	 * Run the Connect stream for a turn against a faked platform result.
+	 *
+	 * @param string $turn   The turn token.
+	 * @param mixed  $result The platform's terminal result, or a WP_Error.
+	 *
+	 * @return string The SSE frames sent.
+	 */
+	private function stream_connect( $turn, $result ) {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+
+		$client = new class() extends Hyve_Connect {
+			/**
+			 * The faked terminal result.
+			 *
+			 * @var mixed
+			 */
+			public $result;
+
+			/**
+			 * Return the faked result.
+			 *
+			 * @param array<string, mixed> $payload  Ignored.
+			 * @param callable             $on_event Ignored.
+			 *
+			 * @return mixed
+			 */
+			public function stream_chat( $payload, $on_event ) {
+				return $this->result;
+			}
+		};
+
+		$client->result = $result;
+
+		$property = new ReflectionProperty( Hyve_Connect::class, 'instance' );
+		$property->setAccessible( true );
+		$property->setValue( null, $client );
+
+		$events = '';
+
+		ob_start(
+			function ( $buffer ) use ( &$events ) {
+				$events .= $buffer;
+
+				return '';
+			}
+		);
+
+		$stream = new ReflectionMethod( Stream::class, 'stream_connect' );
+		$stream->setAccessible( true );
+		$stream->invoke( new Stream(), $turn, 'Hello?', 'th-1', null, false, Main::get_settings(), 'No answer.' );
+
+		ob_end_clean();
+		$property->setValue( null, null );
+
+		return $events;
+	}
+
+	/**
+	 * The Connect stream records its turn and keeps the reply, unless the
+	 * widget's poll fallback claimed the turn first.
+	 */
+	public function test_connect_stream_records_unless_the_fallback_claimed_the_turn() {
+		$answer = [
+			'thread_id' => 'th-1',
+			'answered'  => true,
+			'reply'     => '<p>Hi</p>',
+		];
+
+		set_transient( 'hyve_stream_turn_TurnOwnedByStream0000000', 1, HOUR_IN_SECONDS );
+
+		$this->assertStringContainsString( 'event: done', $this->stream_connect( 'TurnOwnedByStream0000000', $answer ) );
+		$this->assertSame( 1, (int) Threads::get_thread_count() );
+		$this->assertIsArray( get_transient( 'hyve_stream_reply_TurnOwnedByStream0000000' )['data'] );
+
+		// The fallback claimed this one first.
+		set_transient( 'hyve_stream_turn_TurnOwnedByFallback00000', 1, HOUR_IN_SECONDS );
+		API::claim_transient( 'hyve_stream_turn_TurnOwnedByFallback00000' );
+
+		$responses = did_action( 'hyve_chat_response' );
+
+		$this->assertStringContainsString( 'event: done', $this->stream_connect( 'TurnOwnedByFallback00000', $answer ) );
+		$this->assertSame( 1, (int) Threads::get_thread_count() );
+		$this->assertSame( $responses, did_action( 'hyve_chat_response' ) );
+		$this->assertFalse( get_transient( 'hyve_stream_reply_TurnOwnedByFallback00000' ) );
+	}
+
+	/**
+	 * A failed Connect stream records nothing: the widget falls back to
+	 * polling on the error event, and that turn records the message.
+	 */
+	public function test_connect_stream_error_records_nothing() {
+		set_transient( 'hyve_stream_turn_TurnWithError00000000000', 1, HOUR_IN_SECONDS );
+
+		$events = $this->stream_connect( 'TurnWithError00000000000', new WP_Error( 'connect_unavailable', 'Down.' ) );
+
+		$this->assertStringContainsString( 'event: error', $events );
+		$this->assertSame( 0, (int) Threads::get_thread_count() );
+		$this->assertSame( 1, get_transient( 'hyve_stream_turn_TurnWithError00000000000' ) );
+	}
+
+	/**
+	 * A stream whose turn is claimed by a parallel stream request records
+	 * once: only one claim wins.
+	 */
+	public function test_turn_is_claimed_once() {
+		$token = $this->start_stream();
+
+		$this->assertTrue( API::claim_stream_turn( $token, 'conv_visitor' ) );
+		$this->assertFalse( API::claim_stream_turn( $token, 'conv_visitor' ) );
+	}
+}

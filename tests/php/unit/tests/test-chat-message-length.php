@@ -254,4 +254,107 @@ class Test_Chat_Message_Length extends WP_UnitTestCase {
 	public function test_widget_gets_the_limit() {
 		$this->assertSame( API::MAX_MESSAGE_LENGTH, ( new Main() )->get_frontend_data()['messageLimit'] );
 	}
+
+	/**
+	 * Escape a message the way the widget sends it (text node to innerHTML).
+	 *
+	 * @param string $typed What the visitor typed.
+	 *
+	 * @return string
+	 */
+	private function as_sent( $typed ) {
+		return strtr(
+			$typed,
+			[
+				'&'      => '&amp;',
+				'<'      => '&lt;',
+				'>'      => '&gt;',
+				"\u{a0}" => '&nbsp;',
+			]
+		);
+	}
+
+	/**
+	 * The limit counts what the visitor typed, not the escaped text the widget sends.
+	 */
+	public function test_limit_counts_typed_characters_of_an_escaped_message() {
+		foreach ( [ '<a & b>', "\u{a0}", '&amp;' ] as $unit ) {
+			$typed = mb_substr( str_repeat( $unit, API::MAX_MESSAGE_LENGTH ), 0, API::MAX_MESSAGE_LENGTH );
+
+			$this->assertSame( 'resp_run1', $this->send( $this->as_sent( $typed ) )['query_run'] ?? null, $unit );
+
+			$this->requests = [];
+
+			$this->assert_refused( $this->send( $this->as_sent( $typed . 'x' ) ) );
+		}
+	}
+
+	/**
+	 * Only the widget's own escapes count as one character: other entities,
+	 * which the widget never sends, count as sent.
+	 */
+	public function test_other_entities_count_as_sent() {
+		$this->assert_refused( $this->send( str_repeat( '&hellip;', 600 ) ) );
+	}
+
+	/**
+	 * In Connect mode a message the platform would refuse for its sent length
+	 * is refused here, before the platform is called.
+	 */
+	public function test_connect_refuses_an_escaped_message_over_the_platform_limit() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+
+		$data = $this->send( $this->as_sent( str_repeat( '&', 1000 ) ) );
+
+		$this->assertSame( 'message_too_long', $data['code'] );
+		$this->assertSame( [], $this->requests );
+	}
+
+	/**
+	 * A thread id longer than any the site or platform mints is refused
+	 * before anything is sent or stored.
+	 */
+	public function test_oversized_thread_id_is_refused() {
+		foreach ( [ 'POST', 'GET' ] as $method ) {
+			$request = new WP_REST_Request( $method, '/hyve/v1/chat' );
+			$request->set_header( 'x_wp_nonce', wp_create_nonce( 'wp_rest' ) );
+			$request->set_param( 'message', 'Hi' );
+			$request->set_param( 'thread_id', str_repeat( 'a', 129 ) );
+			$request->set_param( 'run_id', 'resp_1' );
+			$request->set_param( 'record_id', 0 );
+
+			$response = rest_do_request( $request );
+
+			$this->assertSame( 400, $response->get_status(), $method );
+		}
+
+		$this->assertSame( [], $this->requests );
+		$this->assertSame( 0, (int) Threads::get_thread_count() );
+	}
+
+	/**
+	 * An oversized page URL is dropped, not stored, and the turn is still answered.
+	 */
+	public function test_oversized_page_url_is_not_stored() {
+		$long = home_url( '/?q=' . str_repeat( 'a', 3000 ) );
+		$ok   = home_url( '/?q=fine' );
+
+		$dropped = $this->send(
+			'Hi',
+			[
+				'mode'     => 'stream',
+				'page_url' => $long,
+			]
+		);
+		$kept    = $this->send(
+			'Hi',
+			[
+				'mode'     => 'stream',
+				'page_url' => $ok,
+			]
+		);
+
+		$this->assertArrayNotHasKey( 'page', get_transient( 'hyve_stream_job_' . $dropped['stream_token'] )['debug'] );
+		$this->assertSame( $ok, get_transient( 'hyve_stream_job_' . $kept['stream_token'] )['debug']['page'] );
+	}
 }

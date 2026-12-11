@@ -159,6 +159,105 @@ test.describe( 'Chat replies shown as text', () => {
 		);
 	} );
 
+	test( 'a stream that never answers falls back with its token and takes the served turn', async ( {
+		page,
+	} ) => {
+		const posts = [];
+
+		await page.goto( `?p=${ postId }` );
+		await page.waitForFunction( () => window.hyveApp && window.hyveClient );
+
+		await page.route(
+			/.*(?:rest_route=%2Fhyve%2Fv1%2Fchat|\/wp-json\/hyve\/v1\/chat).*/,
+			( route ) => {
+				const request = route.request();
+				let body;
+
+				if ( 'POST' !== request.method() ) {
+					// The stream's reply, which it recorded, served once.
+					body = {
+						status: 'completed',
+						success: true,
+						message: '<p>Served from the stream.</p>',
+						thread_id: 'th-e2e',
+						record_id: 77,
+					};
+				} else if ( 'stream' === request.postDataJSON().mode ) {
+					body = {
+						stream_token: 'StreamTokenE2E0000000000',
+						thread_id: 'th-e2e',
+						record_id: null,
+					};
+				} else {
+					posts.push( request.postDataJSON() );
+					body = {
+						thread_id: 'th-e2e',
+						query_run: 'StreamTokenE2E0000000000',
+						record_id: null,
+					};
+				}
+
+				return route.fulfill( {
+					status: 200,
+					contentType: 'application/json',
+					body: JSON.stringify( body ),
+				} );
+			}
+		);
+
+		// A host that buffers the stream: no event ever reaches the widget.
+		await page.evaluate( () => {
+			const originalFetch = window.fetch.bind( window );
+
+			window.fetch = ( input, init ) =>
+				String( input ).includes( 'action=hyve_stream' )
+					? Promise.resolve(
+							new window.Response(
+								new window.ReadableStream( {
+									// Aborting a real fetch fails its read.
+									start( controller ) {
+										init?.signal?.addEventListener(
+											'abort',
+											() =>
+												controller.error(
+													new window.DOMException(
+														'Aborted',
+														'AbortError'
+													)
+												)
+										);
+									},
+								} ),
+								{
+									status: 200,
+									headers: {
+										'Content-Type': 'text/event-stream',
+									},
+								}
+							)
+					  )
+					: originalFetch( input, init );
+		} );
+
+		await page
+			.getByRole( 'textbox', { name: 'Write a reply…' } )
+			.fill( 'Hello' );
+		await page
+			.locator( '#hyve-send-button' )
+			.getByRole( 'button' )
+			.click( { force: true } );
+
+		await expect( page.getByText( 'Served from the stream.' ) ).toBeVisible(
+			{ timeout: 20000 }
+		);
+
+		expect( posts ).toHaveLength( 1 );
+		expect( posts[ 0 ].stream_token ).toBe( 'StreamTokenE2E0000000000' );
+		expect( await page.evaluate( () => window.hyveApp.recordID ) ).toBe(
+			77
+		);
+	} );
+
 	test( 'a conversation saved by an earlier version is not restored', async ( {
 		page,
 	} ) => {
