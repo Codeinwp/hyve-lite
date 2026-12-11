@@ -164,6 +164,103 @@ test.describe( 'Welcome message', () => {
 	} );
 } );
 
+test.describe( 'Saved conversations in the widget', () => {
+	let postId;
+
+	test.beforeAll( async ( { requestUtils } ) => {
+		const post = await requestUtils.createPost( {
+			title: 'Saved Conversation Post',
+			status: 'publish',
+			content: '<!-- wp:hyve/chat /-->',
+		} );
+		postId = post.id;
+	} );
+
+	test.afterAll( async ( { requestUtils } ) => {
+		await requestUtils.rest( {
+			method: 'DELETE',
+			path: `/wp/v2/posts/${ postId }`,
+			params: { force: true },
+		} );
+	} );
+
+	/**
+	 * Save a conversation record under a storage key, then reload.
+	 *
+	 * @param {import('@playwright/test').Page} page    The page.
+	 * @param {string}                          key     The storage key.
+	 * @param {string}                          message The saved bot reply.
+	 */
+	async function reloadWithSaved( page, key, message ) {
+		await page.goto( `?p=${ postId }` );
+		await page.evaluate(
+			( [ storageKey, reply ] ) => {
+				window.localStorage.setItem(
+					storageKey,
+					JSON.stringify( {
+						timestamp: new Date(),
+						threadID: 'th-saved',
+						recordID: 1,
+						messages: [
+							{
+								time: new Date(),
+								message: reply,
+								sender: 'bot',
+								id: null,
+							},
+						],
+					} )
+				);
+			},
+			[ key, message ]
+		);
+		await page.reload();
+		await page.waitForFunction( () => window.hyveApp && window.hyveClient );
+	}
+
+	test( 'a reply saved before the reply policy is not replayed', async ( {
+		page,
+	} ) => {
+		const foreignRequests = [];
+
+		page.on( 'request', ( request ) => {
+			if ( request.url().includes( FOREIGN_HOST ) ) {
+				foreignRequests.push( request.url() );
+			}
+		} );
+
+		await reloadWithSaved(
+			page,
+			'hyve-chat-v2',
+			`<p>Saved answer.</p>${ OVERLAY }<img src="https://${ FOREIGN_HOST }/p.png?q=secret"><img src="x" onerror="window.__hyveSaved=1">`
+		);
+
+		const box = page.locator( '#hyve-message-box' );
+
+		await expect( box ).not.toContainText( 'Saved answer.' );
+		await expect( box.locator( 'img' ) ).toHaveCount( 0 );
+		expect(
+			await page.evaluate( () =>
+				window.localStorage.getItem( 'hyve-chat-v2' )
+			)
+		).toBeNull();
+		expect(
+			await page.evaluate( () => window.__hyveSaved )
+		).toBeUndefined();
+		expect( foreignRequests ).toEqual( [] );
+	} );
+
+	test( 'a conversation saved by this version is restored', async ( {
+		page,
+	} ) => {
+		await reloadWithSaved( page, 'hyve-chat-v3', '<p>Saved answer.</p>' );
+
+		await expect( page.locator( '#hyve-message-box' ) ).toContainText(
+			'Saved answer.'
+		);
+	} );
+} );
+
 test.describe( 'Reply markup in Messages', () => {
 	test( 'positioned markup stays inside its bubble', async ( {
 		page,

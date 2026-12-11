@@ -10,9 +10,10 @@ import { addQueryArgs } from '@wordpress/url';
 const pingAudio = new Audio( window.hyveClient.audio.ping );
 const { strings } = window.hyveClient;
 
-// Replies stored under the legacy key predate server-side sanitizing, so they are dropped, not restored.
-const CHAT_STORAGE_KEY = 'hyve-chat-v2';
-const LEGACY_CHAT_STORAGE_KEY = 'hyve-chat';
+// Replies stored under a legacy key predate the current reply markup policy
+// (or any server-side sanitizing), so they are dropped, not restored.
+const CHAT_STORAGE_KEY = 'hyve-chat-v3';
+const LEGACY_CHAT_STORAGE_KEYS = [ 'hyve-chat', 'hyve-chat-v2' ];
 
 // Default assistant avatar, reused by the header and the live preview refresh.
 const ROBOT_AVATAR_SVG =
@@ -158,7 +159,9 @@ class App {
 			return;
 		}
 
-		window.localStorage.removeItem( LEGACY_CHAT_STORAGE_KEY );
+		LEGACY_CHAT_STORAGE_KEYS.forEach( ( key ) =>
+			window.localStorage.removeItem( key )
+		);
 
 		const storageData = window.localStorage.getItem( CHAT_STORAGE_KEY );
 
