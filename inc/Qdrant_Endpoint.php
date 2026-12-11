@@ -45,8 +45,12 @@ class Qdrant_Endpoint {
 		'224.0.0.0/4',
 		'240.0.0.0/4',
 		'::/127',
+		'64:ff9b:1::/48',
 		'100::/64',
+		'2001::/23',
 		'2001:db8::/32',
+		'3fff::/20',
+		'5f00::/16',
 		'fc00::/7',
 		'fe80::/10',
 		'fec0::/10',
@@ -220,18 +224,20 @@ class Qdrant_Endpoint {
 			return false;
 		}
 
-		$packed   = (string) inet_pton( $ip );
-		$embedded = 16 === strlen( $packed ) ? self::embedded_ipv4( $packed ) : null;
+		$packed = (string) inet_pton( $ip );
 
-		if ( null !== $embedded ) {
-			return self::is_public_ip( $embedded );
-		}
-
-		// The list, not PHP's filter alone, whose ranges vary by version.
+		// The list, not PHP's filter alone, whose ranges vary by version. Checked
+		// before the embedded IPv4: a local-use NAT64 prefix is never public.
 		foreach ( self::NON_PUBLIC as $range ) {
 			if ( self::in_range( $packed, $range ) ) {
 				return false;
 			}
+		}
+
+		$embedded = 16 === strlen( $packed ) ? self::embedded_ipv4( $packed ) : null;
+
+		if ( null !== $embedded ) {
+			return self::is_public_ip( $embedded );
 		}
 
 		return false !== filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE );

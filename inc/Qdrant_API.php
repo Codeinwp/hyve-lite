@@ -79,6 +79,12 @@ class Qdrant_API {
 	public const TARGET = 'hyve_qdrant_target';
 
 	/**
+	 * Option naming a cluster whose collection was recreated and whose reset
+	 * has not completed yet, so the next connect to it resets again.
+	 */
+	public const RESET_PENDING = 'hyve_qdrant_reset_pending';
+
+	/**
 	 * Current payload index version: 2 adds the website_url index.
 	 *
 	 * @var int
@@ -239,8 +245,8 @@ class Qdrant_API {
 			return $collection_exists;
 		}
 
-		// A recreated collection holds none of this site's chunks.
-		$fresh = $moved || ! $collection_exists || 'active' !== self::fresh_option( 'hyve_qdrant_status' );
+		// A recreated collection holds none of this site's chunks, until a reset completes.
+		$fresh = $moved || ! $collection_exists || 'active' !== self::fresh_option( 'hyve_qdrant_status' ) || self::fresh_option( self::RESET_PENDING ) === $this->client_target();
 
 		if ( ! $collection_exists ) {
 			$create_collection = $this->create_collection();
@@ -248,6 +254,8 @@ class Qdrant_API {
 			if ( is_wp_error( $create_collection ) ) {
 				return $create_collection;
 			}
+
+			update_option( self::RESET_PENDING, $this->client_target(), false );
 		}
 
 		// Ensure the payload index required to filter/delete by post_id exists,
@@ -278,6 +286,7 @@ class Qdrant_API {
 			update_option( self::CONNECTION, wp_generate_uuid4(), false );
 			DB_Table::instance()->update_storage( 'WordPress', 'Qdrant' );
 			update_option( self::SITE, self::site_key() );
+			delete_option( self::RESET_PENDING );
 		}
 
 		// Recorded only now: a failed switch keeps the old cluster and its state.
@@ -1486,7 +1495,8 @@ class Qdrant_API {
 		$error = get_option( self::ERROR_OPTION_KEY, false );
 
 		if ( $remaining > 0 && is_array( $error ) && ! empty( $error['date'] ) ) {
-			$status['error'] = (string) ( $error['message'] ?? '' );
+			// Fixed text by code: an earlier version stored the remote reply.
+			$status['error'] = is_numeric( $error['code'] ?? 0 ) ? self::safe_message( (int) ( $error['code'] ?? 0 ) ) : (string) ( $error['message'] ?? '' );
 		}
 
 		return $status;
