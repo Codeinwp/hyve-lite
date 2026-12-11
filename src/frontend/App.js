@@ -14,6 +14,9 @@ const { strings } = window.hyveClient;
 const CHAT_STORAGE_KEY = 'hyve-chat-v2';
 const LEGACY_CHAT_STORAGE_KEY = 'hyve-chat';
 
+// Error codes whose server message is shown to the visitor as is.
+const SERVER_MESSAGE_CODES = [ 'rate_limited', 'kb_empty', 'message_too_long' ];
+
 // Default assistant avatar, reused by the header and the live preview refresh.
 const ROBOT_AVATAR_SVG =
 	'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 2a2 2 0 0 1 2 2v1h3a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3h-3l-4 3v-3H7a3 3 0 0 1-3-3V8a3 3 0 0 1 3-3h3V4a2 2 0 0 1 2-2Z"/><circle cx="9.5" cy="11.5" r="1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="11.5" r="1" fill="currentColor" stroke="none"/></svg>';
@@ -568,9 +571,9 @@ class App {
 				// A real content/server error (e.g. flagged) — not a transport
 				// problem, so surface it instead of falling back.
 				this.removeMessage( 'hyve-preloader' );
-				// The throttle and empty-KB messages arrive already translated.
+				// These messages arrive already translated.
 				this.add(
-					[ 'rate_limited', 'kb_empty' ].includes( setup.code )
+					SERVER_MESSAGE_CODES.includes( setup.code )
 						? setup.error
 						: strings.tryAgain,
 					'bot'
@@ -884,10 +887,8 @@ class App {
 
 				if ( 'content_flagged' === response.code ) {
 					text = strings.flagged;
-				} else if (
-					[ 'rate_limited', 'kb_empty' ].includes( response.code )
-				) {
-					// The throttle and empty-KB messages arrive already translated.
+				} else if ( SERVER_MESSAGE_CODES.includes( response.code ) ) {
+					// These messages arrive already translated.
 					text = response.error;
 				}
 
@@ -2879,11 +2880,16 @@ class App {
 			className: 'hyve-write',
 		} );
 
+		// Localized as a string, and absent from pages cached before the limit
+		// existed; the server enforces it either way.
+		const messageLimit = Number( window.hyveClient.messageLimit );
+
 		const chatInputText = this.createElement( 'input', {
 			className: 'hyve-input-text',
 			type: 'text',
 			id: 'hyve-text-input',
 			placeholder: strings.reply,
+			...( 0 < messageLimit ? { maxLength: messageLimit } : {} ),
 		} );
 
 		const chatSendButton = this.createElement(

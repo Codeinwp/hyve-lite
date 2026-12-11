@@ -281,6 +281,16 @@ class OpenAI {
 	public const REWRITE_MAX_TOKENS = 400;
 
 	/**
+	 * The shape of a chat run id: an OpenAI Response id, or a Connect run token.
+	 * A JSON Schema pattern, so the chat route can use it too.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var string
+	 */
+	public const RUN_ID_PATTERN = '^[A-Za-z0-9_-]{1,128}$';
+
+	/**
 	 * Instructions for the retrieval query rewrite. Mirrored by the platform's
 	 * OpenRouterQueryRewriter.
 	 *
@@ -1279,13 +1289,22 @@ PROMPT;
 	 * @return mixed
 	 */
 	public function get_response( $response_id ) {
+		// The id is a path segment: anything else could reach other API paths with the site's key.
+		if ( 1 !== preg_match( '/' . self::RUN_ID_PATTERN . '/D', $response_id ) ) {
+			return new \WP_Error( 'unknown_error', __( 'An error occurred while getting the messages.', 'hyve-lite' ) );
+		}
+
 		$response = $this->request( 'responses/' . $response_id, [], 'GET' );
 
 		if ( is_wp_error( $response ) ) {
 			return $response;
 		}
 
-		if ( ! isset( $response->id ) || ( isset( $response->error ) && ( is_object( $response->error ) || $response->error ) ) ) {
+		if (
+			! isset( $response->id ) ||
+			( isset( $response->object ) && 'response' !== $response->object ) ||
+			( isset( $response->error ) && ( is_object( $response->error ) || $response->error ) )
+		) {
 			return new \WP_Error( 'unknown_error', __( 'An error occurred while getting the messages.', 'hyve-lite' ) );
 		}
 

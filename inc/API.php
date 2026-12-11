@@ -123,6 +123,24 @@ class API extends BaseAPI {
 	const REWRITE_LONG_CHARS = 300;
 
 	/**
+	 * The longest chat message accepted, in characters, unless filtered.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var int
+	 */
+	public const MAX_MESSAGE_LENGTH = 4000;
+
+	/**
+	 * Transient prefix for a poll run waiting to be delivered.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var string
+	 */
+	private const PENDING_RUN_PREFIX = 'hyve_run_';
+
+	/**
 	 * Ensures only one instance of the class is loaded.
 	 *
 	 * @return API An instance of the class.
@@ -366,6 +384,7 @@ class API extends BaseAPI {
 						'run_id'    => [
 							'required' => true,
 							'type'     => 'string',
+							'pattern'  => OpenAI::RUN_ID_PATTERN,
 						],
 						'thread_id' => [
 							'required' => true,
@@ -1815,19 +1834,34 @@ class API extends BaseAPI {
 			return $this->get_chat_connect( $request );
 		}
 
-		$run_id    = $request->get_param( 'run_id' );
-		$thread_id = $request->get_param( 'thread_id' );
-		$query     = $request->get_param( 'message' );
-		$record_id = $request->get_param( 'record_id' );
+		$run_id = (string) $request->get_param( 'run_id' );
+		$run    = $this->pending_run( $run_id, (string) $request->get_param( 'thread_id' ) );
+
+		if ( null === $run ) {
+			return rest_ensure_response( [ 'error' => __( 'No messages found.', 'hyve-lite' ) ] );
+		}
+
+		// The turn as sent, not as the poll describes it.
+		$thread_id = $run['thread_id'];
+		$query     = $run['message'];
+		$record_id = $run['record_id'];
+		$is_test   = $run['is_test'];
 
 		$openai = OpenAI::instance();
 
-		$is_test = (bool) $request->get_param( 'is_test' );
-
 		$response = $openai->get_response( $run_id );
 
+		if ( ! is_wp_error( $response ) && isset( $response->status ) && in_array( $response->status, [ 'queued', 'in_progress' ], true ) ) {
+			return rest_ensure_response( [ 'status' => $response->status ] );
+		}
+
+		// The run is final: claim it, so only one poll records it, fires its hooks or runs its tools.
+		if ( ! delete_transient( self::PENDING_RUN_PREFIX . $run_id ) ) {
+			return rest_ensure_response( [ 'error' => __( 'No messages found.', 'hyve-lite' ) ] );
+		}
+
 		if ( is_wp_error( $response ) ) {
-			$this->record_error_event( (string) $thread_id, $record_id, (string) $response->get_error_code(), $this->get_error_message( $response ), $is_test );
+			$this->record_error_event( $thread_id, $record_id, (string) $response->get_error_code(), $this->get_error_message( $response ), $is_test );
 			return rest_ensure_response( [ 'error' => $this->get_error_message( $response ) ] );
 		}
 
@@ -1878,8 +1912,13 @@ class API extends BaseAPI {
 		// Kept before $response is reused for the reply text below.
 		$run_usage = isset( $response->usage ) ? $response->usage : null;
 
+		/**
+		 * Provider items, read loosely below.
+		 *
+		 * @var array<int, mixed> $message
+		 */
 		$message = array_filter(
-			$response->output,
+			isset( $response->output ) && is_array( $response->output ) ? $response->output : [],
 			function ( $message ) {
 				return (
 					isset( $message->type, $message->status, $message->role ) &&
@@ -1975,7 +2014,7 @@ class API extends BaseAPI {
 		);
 
 		// Skip recording for admin live-preview test chats (see send_chat).
-		if ( ! $request->get_param( 'is_test' ) ) {
+		if ( ! $is_test ) {
 			do_action( 'hyve_chat_response', $run_id, $thread_id, $query, $record_id, $payload, $response );
 		}
 
@@ -3171,18 +3210,39 @@ class API extends BaseAPI {
 	 * @return \WP_REST_Response
 	 */
 	public function send_chat( $request ) {
+		$is_admin = current_user_can( 'manage_options' );
+
+		// Only the admin live preview may keep its turns out of Messages.
+		$is_test = $is_admin && (bool) $request->get_param( 'is_test' );
+
 		// Public chat is metered (platform allowance in Connect mode, the site's
 		// OpenAI key otherwise). Throttle logged-out visitors per IP so a loop
 		// cannot drain the allowance; admins (the preview) are exempt.
-		if ( ! current_user_can( 'manage_options' ) && $this->chat_rate_limited() ) {
-			if ( ! $request->get_param( 'is_test' ) ) {
-				$this->record_rate_limited_event( $request->get_param( 'record_id' ) );
-			}
+		if ( ! $is_admin && $this->chat_rate_limited() ) {
+			$this->record_rate_limited_event( $request->get_param( 'record_id' ) );
 
 			return rest_ensure_response(
 				[
 					'error' => __( 'You are sending messages too quickly. Please wait a moment and try again.', 'hyve-lite' ),
 					'code'  => 'rate_limited',
+				]
+			);
+		}
+
+		$max_length = self::max_message_length();
+
+		// Refused before anything is sent or stored.
+		if ( mb_strlen( (string) $request->get_param( 'message' ) ) > $max_length ) {
+			return rest_ensure_response(
+				[
+					'error' => esc_html(
+						sprintf(
+							// translators: %s: the maximum number of characters.
+							__( 'Your message is too long. Please keep it under %s characters.', 'hyve-lite' ),
+							number_format_i18n( $max_length )
+						)
+					),
+					'code'  => 'message_too_long',
 				]
 			);
 		}
@@ -3196,7 +3256,7 @@ class API extends BaseAPI {
 				(string) $request->get_param( 'thread_id' ),
 				$request->get_param( 'record_id' ),
 				(string) $request->get_param( 'message' ),
-				(bool) $request->get_param( 'is_test' ),
+				$is_test,
 				(string) $prepared->get_error_code(),
 				$this->get_error_message( $prepared ),
 				is_array( $error_data ) && ! empty( $error_data['categories'] ) && is_array( $error_data['categories'] ) ? $error_data['categories'] : []
@@ -3210,7 +3270,6 @@ class API extends BaseAPI {
 			);
 		}
 
-		$is_test        = (bool) $request->get_param( 'is_test' );
 		$request_record = $request->get_param( 'record_id' );
 		$request_record = $request_record ? $request_record : null;
 
@@ -3271,12 +3330,25 @@ class API extends BaseAPI {
 		// Test chats from the admin live preview are not recorded as threads, so
 		// they never pollute the conversation history or the analytics charts.
 		$record_id = $is_test ? null : apply_filters( 'hyve_chat_request', $thread_id, $request_record, $prepared['message'] );
+		$record_id = $record_id ? $record_id : null;
+
+		// The poll delivers only runs this site created, to the thread that sent them.
+		set_transient(
+			self::PENDING_RUN_PREFIX . $query_run,
+			[
+				'thread_id' => (string) $thread_id,
+				'record_id' => $record_id,
+				'message'   => $prepared['message'],
+				'is_test'   => $is_test,
+			],
+			HOUR_IN_SECONDS
+		);
 
 		return rest_ensure_response(
 			[
 				'thread_id' => $thread_id,
 				'query_run' => $query_run,
-				'record_id' => $record_id ? $record_id : null,
+				'record_id' => $record_id,
 				'content'   => $prepared['context'],
 			]
 		);
@@ -3401,14 +3473,12 @@ class API extends BaseAPI {
 	 * @return \WP_REST_Response
 	 */
 	private function get_chat_connect( $request ) {
-		$run_id = $request->get_param( 'run_id' );
-		$job    = $run_id ? get_transient( 'hyve_connect_run_' . $run_id ) : false;
+		$run_id = (string) $request->get_param( 'run_id' );
+		$job    = '' !== $run_id ? self::claim_transient( 'hyve_connect_run_' . $run_id ) : null;
 
 		if ( ! is_array( $job ) ) {
 			return rest_ensure_response( [ 'error' => __( 'No messages found.', 'hyve-lite' ) ] );
 		}
-
-		delete_transient( 'hyve_connect_run_' . $run_id );
 
 		/**
 		 * Restores the extension state stashed by `hyve_connect_run_extras` when
@@ -3752,6 +3822,76 @@ class API extends BaseAPI {
 		}
 
 		return $query_run;
+	}
+
+	/**
+	 * The poll run this site created for a thread and has not yet delivered.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string $run_id    The run ID.
+	 * @param string $thread_id The thread the poll names.
+	 *
+	 * @return array{thread_id: string, record_id: int|null, message: string, is_test: bool}|null
+	 */
+	private function pending_run( $run_id, $thread_id ) {
+		$run = '' !== $run_id ? get_transient( self::PENDING_RUN_PREFIX . $run_id ) : false;
+
+		if ( ! is_array( $run ) || ! isset( $run['thread_id'] ) || ! hash_equals( (string) $run['thread_id'], $thread_id ) ) {
+			return null;
+		}
+
+		return [
+			'thread_id' => (string) $run['thread_id'],
+			'record_id' => ! empty( $run['record_id'] ) ? (int) $run['record_id'] : null,
+			'message'   => isset( $run['message'] ) ? (string) $run['message'] : '',
+			'is_test'   => ! empty( $run['is_test'] ),
+		];
+	}
+
+	/**
+	 * Read a single-use transient and delete it. Null when it is missing or a
+	 * parallel request claimed it first.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string $key The transient name.
+	 *
+	 * @return mixed
+	 */
+	public static function claim_transient( $key ) {
+		$value = get_transient( $key );
+
+		if ( false === $value || ! delete_transient( $key ) ) {
+			return null;
+		}
+
+		return $value;
+	}
+
+	/**
+	 * The longest chat message accepted, in characters.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @return int
+	 */
+	public static function max_message_length() {
+		/**
+		 * Filters the longest chat message accepted, in characters. Connect mode
+		 * never goes above the platform's limit.
+		 *
+		 * @since 2.1.0
+		 *
+		 * @param int $length Default 4000.
+		 */
+		$length = (int) apply_filters( 'hyve_chat_max_message_length', self::MAX_MESSAGE_LENGTH );
+
+		if ( Hyve_Connect::is_active() ) {
+			$length = min( $length, Hyve_Connect::MAX_MESSAGE_LENGTH );
+		}
+
+		return max( 1, $length );
 	}
 
 	/**

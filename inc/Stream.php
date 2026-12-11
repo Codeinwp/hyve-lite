@@ -189,15 +189,13 @@ class Stream {
 			exit;
 		}
 
-		$job = $token ? get_transient( 'hyve_stream_job_' . $token ) : false;
+		// Consume the job so it cannot be replayed, even by a parallel request.
+		$job = $token ? API::claim_transient( 'hyve_stream_job_' . $token ) : null;
 
 		if ( ! is_array( $job ) ) {
 			status_header( 410 );
 			exit;
 		}
-
-		// Consume the job so it cannot be replayed.
-		delete_transient( 'hyve_stream_job_' . $token );
 
 		$thread_id       = isset( $job['thread_id'] ) ? $job['thread_id'] : '';
 		$record_id       = isset( $job['record_id'] ) ? $job['record_id'] : null;
