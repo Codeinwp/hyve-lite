@@ -189,8 +189,14 @@ class Qdrant_API {
 			return;
 		}
 
+		$parts = Qdrant_Endpoint::config_parts( $endpoint );
+
+		if ( null === $parts ) {
+			return;
+		}
+
 		$this->endpoint      = $endpoint;
-		list( $host, $port ) = Qdrant_Endpoint::config_parts( $endpoint );
+		list( $host, $port ) = $parts;
 
 		$config = new \Qdrant\Config( $host, $port );
 		$config->setApiKey( $api_key );
@@ -233,6 +239,9 @@ class Qdrant_API {
 			return $collection_exists;
 		}
 
+		// A recreated collection holds none of this site's chunks.
+		$fresh = $moved || ! $collection_exists || 'active' !== self::fresh_option( 'hyve_qdrant_status' );
+
 		if ( ! $collection_exists ) {
 			$create_collection = $this->create_collection();
 
@@ -255,13 +264,16 @@ class Qdrant_API {
 		// Qdrant was inactive must not come back, and a new cluster lacks the
 		// old one's, also when the endpoint changes while connected. Re-saving
 		// settings on a live connection to the same cluster keeps all of it.
-		if ( $moved || 'active' !== self::fresh_option( 'hyve_qdrant_status' ) ) {
+		if ( $fresh ) {
 			$cleared = $this->delete_site_points();
 
 			if ( true !== $cleared ) {
 				return is_wp_error( $cleared ) ? $cleared : new \WP_Error( 'collection_error', __( 'Qdrant did not confirm the clean-up.', 'hyve-lite' ) );
 			}
 
+			// Before the reset: a worker for the old cluster that runs after it
+			// must not find its own target still recorded.
+			update_option( self::TARGET, $this->client_target(), false );
 			delete_post_meta_by_key( self::CURRENT_GENERATION );
 			update_option( self::CONNECTION, wp_generate_uuid4(), false );
 			DB_Table::instance()->update_storage( 'WordPress', 'Qdrant' );
@@ -270,7 +282,7 @@ class Qdrant_API {
 
 		// Recorded only now: a failed switch keeps the old cluster and its state.
 		update_option( self::SCHEMA, self::SCHEMA_VERSION );
-		update_option( self::TARGET, $this->target(), false );
+		update_option( self::TARGET, $this->client_target(), false );
 		update_option( 'hyve_qdrant_status', 'active' );
 		delete_option( self::MIGRATE_RETRY_AT );
 
@@ -1040,12 +1052,16 @@ class Qdrant_API {
 	}
 
 	/**
-	 * Host and port this client talks to.
+	 * Scheme, host and port this client talks to, or '' without a client.
+	 *
+	 * @since 2.1.0
 	 *
 	 * @return string
 	 */
-	private function target() {
-		return implode( ':', Qdrant_Endpoint::config_parts( $this->endpoint ) );
+	public function client_target() {
+		$parts = Qdrant_Endpoint::config_parts( $this->endpoint );
+
+		return null === $parts ? '' : implode( ':', $parts );
 	}
 
 	/**
@@ -1303,7 +1319,7 @@ class Qdrant_API {
 		$target = self::fresh_option( self::TARGET );
 
 		// Built before a switch to another cluster; a worker built after it uploads.
-		if ( '' !== $target && $target !== $this->target() ) {
+		if ( '' !== $target && $target !== $this->client_target() ) {
 			self::schedule_migration();
 			return;
 		}
@@ -1337,7 +1353,7 @@ class Qdrant_API {
 		}
 
 		// Rows stay unmigrated if a reconnect or move reset the connection meanwhile.
-		$db_table->mark_uploaded( $uploaded, $connection );
+		$db_table->mark_uploaded( $uploaded, $connection, $this->client_target() );
 
 		if ( $db_table->get_unmigrated_count() > 0 ) {
 			self::schedule_migration( 10 );

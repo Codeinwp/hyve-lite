@@ -74,13 +74,26 @@ class Hyve_Fake_Qdrant {
 	 * @return void
 	 */
 	public function attach( Qdrant_API $qdrant ) {
+		self::use_handler( $qdrant, $this );
+	}
+
+	/**
+	 * Route a client's requests to a Guzzle handler, with the default middleware.
+	 *
+	 * @param Qdrant_API $qdrant  Instance built with credentials.
+	 * @param callable   $handler Handler.
+	 * @phpstan-param callable(\Psr\Http\Message\RequestInterface, array<string, mixed>): \GuzzleHttp\Promise\PromiseInterface $handler
+	 *
+	 * @return void
+	 */
+	public static function use_handler( Qdrant_API $qdrant, callable $handler ) {
 		$transport_property = new ReflectionProperty( Qdrant\Qdrant::class, 'client' );
 		$transport_property->setAccessible( true );
 		$transport     = $transport_property->getValue( $qdrant->client );
 		$http_property = new ReflectionProperty( Qdrant\Http\GuzzleClient::class, 'client' );
 		$http_property->setAccessible( true );
 		$config            = $http_property->getValue( $transport )->getConfig();
-		$config['handler'] = HandlerStack::create( $this );
+		$config['handler'] = HandlerStack::create( $handler );
 		$http_property->setValue( $transport, new Client( $config ) );
 	}
 

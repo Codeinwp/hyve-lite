@@ -300,7 +300,7 @@ class QdrantEndpointTest extends WP_UnitTestCase {
 	public function test_redirects_are_not_followed() {
 		$qdrant = new Qdrant_API( 'test-key', 'https://qdrant.test' );
 		$calls  = [];
-		$this->replace_handler(
+		Hyve_Fake_Qdrant::use_handler(
 			$qdrant,
 			function ( $request ) use ( &$calls ) {
 				$calls[] = (string) $request->getUri();
@@ -321,8 +321,55 @@ class QdrantEndpointTest extends WP_UnitTestCase {
 		$this->assertSame( [ 'http://127.0.0.1', 6334 ], Qdrant_Endpoint::config_parts( 'http://127.0.0.1:6334' ) );
 		$this->assertSame( [ 'https://xyz.cloud.qdrant.io', 6333 ], Qdrant_Endpoint::config_parts( 'https://xyz.cloud.qdrant.io:6333' ) );
 		$this->assertSame( [ 'https://xyz.cloud.qdrant.io', 6333 ], Qdrant_Endpoint::config_parts( 'https://xyz.cloud.qdrant.io' ) );
-		// Stored before validation existed: passed through unchanged.
-		$this->assertSame( [ 'http://qdrant.lan/', 6333 ], Qdrant_Endpoint::config_parts( 'http://qdrant.lan/' ) );
+		$this->assertSame( [ 'https://q.example.com', 6333 ], Qdrant_Endpoint::config_parts( 'https://Q.Example.com' ) );
+		// Stored before validation existed: the target the client always reached, and nothing else.
+		$this->assertSame( [ 'http://qdrant.lan', 80 ], Qdrant_Endpoint::config_parts( 'http://qdrant.lan/' ) );
+		$this->assertSame( [ 'http://127.0.0.1', 8089 ], Qdrant_Endpoint::config_parts( 'http://127.0.0.1:8089/?' ) );
+		$this->assertSame( [ 'https://q.example.com', 443 ], Qdrant_Endpoint::config_parts( 'https://q.example.com#' ) );
+		$this->assertNull( Qdrant_Endpoint::config_parts( 'http://[::1' ) );
+	}
+
+	/**
+	 * A stored endpoint from before the update reaches only its scheme, host
+	 * and port: no query or fragment rides along, and an unusable one builds
+	 * no client.
+	 */
+	public function test_stored_legacy_endpoint_reaches_only_its_host_and_port() {
+		$qdrant = new Qdrant_API( 'test-key', 'http://127.0.0.1:8089/?' );
+		$calls  = [];
+		Hyve_Fake_Qdrant::use_handler(
+			$qdrant,
+			function ( $request ) use ( &$calls ) {
+				$calls[] = (string) $request->getUri();
+				return GuzzleHttp\Promise\Create::promiseFor( new GuzzleHttp\Psr7\Response( 200, [], '{"result":{"collections":[]}}' ) );
+			}
+		);
+
+		$qdrant->collection_exists();
+		remove_action( Qdrant_API::MIGRATE_HOOK, [ $qdrant, 'migrate_data' ] );
+
+		$this->assertSame( [ 'http://127.0.0.1:8089/collections' ], $calls );
+		$this->assertNull( ( new Qdrant_API( 'test-key', 'http://[::1' ) )->client );
+	}
+
+	/**
+	 * The endpoint is checked whenever it is saved, also in Hyve Connect
+	 * mode, where it is stored for a later disconnect to use.
+	 */
+	public function test_connect_mode_save_checks_the_endpoint() {
+		update_option( 'hyve_settings', [ 'ai_mode' => \ThemeIsle\HyveLite\Hyve_Connect::MODE_CONNECT ] );
+		add_filter( 'hyve_qdrant_allow_private_endpoint', '__return_false' );
+
+		foreach ( [ 'http://127.0.0.1:' . self::$port . '/?', 'http://127.0.0.1:' . self::$port ] as $endpoint ) {
+			$request = new WP_REST_Request( 'POST', '/hyve/v1/settings' );
+			$request->set_param( 'data', [ 'qdrant_endpoint' => $endpoint ] );
+
+			$this->assertArrayHasKey( 'error', (array) API::instance()->update_settings( $request )->get_data(), $endpoint );
+		}
+
+		$this->assertSame( '', (string) ( Main::get_settings()['qdrant_endpoint'] ?? '' ) );
+		API::instance()->qdrant_deactivate();
+		$this->assertSame( '', $this->probe_log() );
 	}
 
 	/**
@@ -332,24 +379,31 @@ class QdrantEndpointTest extends WP_UnitTestCase {
 	 */
 	public function addresses() {
 		return [
-			'loopback'             => [ '127.0.0.1', false ],
-			'private'              => [ '10.1.2.3', false ],
-			'private 172'          => [ '172.16.0.1', false ],
-			'private 192'          => [ '192.168.1.1', false ],
-			'link-local metadata'  => [ '169.254.169.254', false ],
-			'unspecified'          => [ '0.0.0.0', false ],
-			'carrier-grade nat'    => [ '100.64.0.1', false ],
-			'ipv6 loopback'        => [ '::1', false ],
-			'ipv4-mapped loopback' => [ '::ffff:127.0.0.1', false ],
-			'ipv4-mapped hex'      => [ '::ffff:7f00:1', false ],
-			'ipv4-mapped private'  => [ '::ffff:10.0.0.1', false ],
-			'nat64 private'        => [ '64:ff9b::a00:1', false ],
-			'6to4 loopback'        => [ '2002:7f00:1::', false ],
-			'unique local'         => [ 'fd00::1', false ],
-			'ipv6 link-local'      => [ 'fe80::1', false ],
-			'public v4'            => [ '8.8.8.8', true ],
-			'public v6'            => [ '2001:4860:4860::8888', true ],
-			'ipv4-mapped public'   => [ '::ffff:8.8.8.8', true ],
+			'loopback'              => [ '127.0.0.1', false ],
+			'private'               => [ '10.1.2.3', false ],
+			'private 172'           => [ '172.16.0.1', false ],
+			'private 192'           => [ '192.168.1.1', false ],
+			'link-local metadata'   => [ '169.254.169.254', false ],
+			'unspecified'           => [ '0.0.0.0', false ],
+			'carrier-grade nat'     => [ '100.64.0.1', false ],
+			'benchmarking'          => [ '198.18.0.1', false ],
+			'ietf protocol'         => [ '192.0.0.8', false ],
+			'documentation'         => [ '203.0.113.5', false ],
+			'multicast'             => [ '224.0.0.1', false ],
+			'broadcast'             => [ '255.255.255.255', false ],
+			'ipv4-mapped benchmark' => [ '::ffff:198.18.0.1', false ],
+			'ipv6 documentation'    => [ '2001:db8::1', false ],
+			'ipv6 loopback'         => [ '::1', false ],
+			'ipv4-mapped loopback'  => [ '::ffff:127.0.0.1', false ],
+			'ipv4-mapped hex'       => [ '::ffff:7f00:1', false ],
+			'ipv4-mapped private'   => [ '::ffff:10.0.0.1', false ],
+			'nat64 private'         => [ '64:ff9b::a00:1', false ],
+			'6to4 loopback'         => [ '2002:7f00:1::', false ],
+			'unique local'          => [ 'fd00::1', false ],
+			'ipv6 link-local'       => [ 'fe80::1', false ],
+			'public v4'             => [ '8.8.8.8', true ],
+			'public v6'             => [ '2001:4860:4860::8888', true ],
+			'ipv4-mapped public'    => [ '::ffff:8.8.8.8', true ],
 		];
 	}
 
@@ -388,25 +442,5 @@ class QdrantEndpointTest extends WP_UnitTestCase {
 
 		$this->assertArrayHasKey( 'error', $response );
 		$this->assertSame( '', $this->probe_log() );
-	}
-
-	/**
-	 * Point a client at a custom Guzzle handler, with the default middleware.
-	 *
-	 * @param Qdrant_API $qdrant  Client.
-	 * @param callable   $handler Handler.
-	 * @phpstan-param callable(\Psr\Http\Message\RequestInterface, array<string, mixed>): \GuzzleHttp\Promise\PromiseInterface $handler
-	 *
-	 * @return void
-	 */
-	private function replace_handler( $qdrant, $handler ) {
-		$transport_property = new ReflectionProperty( Qdrant\Qdrant::class, 'client' );
-		$transport_property->setAccessible( true );
-		$transport     = $transport_property->getValue( $qdrant->client );
-		$http_property = new ReflectionProperty( Qdrant\Http\GuzzleClient::class, 'client' );
-		$http_property->setAccessible( true );
-		$config            = $http_property->getValue( $transport )->getConfig();
-		$config['handler'] = GuzzleHttp\HandlerStack::create( $handler );
-		$http_property->setValue( $transport, new GuzzleHttp\Client( $config ) );
 	}
 }

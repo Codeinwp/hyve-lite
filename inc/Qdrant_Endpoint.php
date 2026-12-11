@@ -7,6 +7,9 @@
 
 namespace ThemeIsle\HyveLite;
 
+use GuzzleHttp\Psr7\Uri;
+use GuzzleHttp\Psr7\UriResolver;
+
 /**
  * Keeps the Qdrant endpoint to a scheme, host and port, and optionally to
  * public addresses.
@@ -19,6 +22,36 @@ class Qdrant_Endpoint {
 	 * @var int
 	 */
 	public const DEFAULT_PORT = 6333;
+
+	/**
+	 * Ranges the IANA special-purpose registries mark not globally reachable.
+	 *
+	 * @var array<int, string>
+	 */
+	private const NON_PUBLIC = [
+		'0.0.0.0/8',
+		'10.0.0.0/8',
+		'100.64.0.0/10',
+		'127.0.0.0/8',
+		'169.254.0.0/16',
+		'172.16.0.0/12',
+		'192.0.0.0/24',
+		'192.0.2.0/24',
+		'192.88.99.0/24',
+		'192.168.0.0/16',
+		'198.18.0.0/15',
+		'198.51.100.0/24',
+		'203.0.113.0/24',
+		'224.0.0.0/4',
+		'240.0.0.0/4',
+		'::/127',
+		'100::/64',
+		'2001:db8::/32',
+		'fc00::/7',
+		'fe80::/10',
+		'fec0::/10',
+		'ff00::/8',
+	];
 
 	/**
 	 * Reduce an endpoint to `scheme://host[:port]`, or refuse it.
@@ -65,14 +98,17 @@ class Qdrant_Endpoint {
 	}
 
 	/**
-	 * Host and port for the Qdrant client. An endpoint without an explicit
-	 * port, or stored before validation existed, is passed through as before.
+	 * Scheme with host, and port, the Qdrant client connects to. An endpoint
+	 * without an explicit port gets the client's `:6333` appended, so a value
+	 * stored before validation existed keeps the target it always reached
+	 * (a root slash, `?` or `#` moved that port into the path, query or
+	 * fragment) and loses everything else. Also identifies a cluster.
 	 *
 	 * @since 2.1.0
 	 *
 	 * @param string $endpoint Stored endpoint.
 	 *
-	 * @return array{0: string, 1: int}
+	 * @return array{0: string, 1: int}|null Null when no request could be built.
 	 */
 	public static function config_parts( $endpoint ) {
 		$normalized = self::normalize( $endpoint );
@@ -81,7 +117,20 @@ class Qdrant_Endpoint {
 			return [ $parts[1], (int) $parts[2] ];
 		}
 
-		return [ $endpoint, self::DEFAULT_PORT ];
+		try {
+			$uri = UriResolver::resolve( new Uri( trim( (string) $endpoint ) . ':' . self::DEFAULT_PORT ), new Uri( '/collections' ) );
+		} catch ( \Throwable $e ) {
+			return null;
+		}
+
+		$scheme = strtolower( $uri->getScheme() );
+		$host   = strtolower( $uri->getHost() );
+
+		if ( '' === $host || ! in_array( $scheme, [ 'http', 'https' ], true ) ) {
+			return null;
+		}
+
+		return [ $scheme . '://' . $host, $uri->getPort() ?? ( 'https' === $scheme ? 443 : 80 ) ];
 	}
 
 	/**
@@ -171,25 +220,45 @@ class Qdrant_Endpoint {
 			return false;
 		}
 
-		$packed = (string) inet_pton( $ip );
+		$packed   = (string) inet_pton( $ip );
+		$embedded = 16 === strlen( $packed ) ? self::embedded_ipv4( $packed ) : null;
 
-		if ( 16 === strlen( $packed ) ) {
-			$embedded = self::embedded_ipv4( $packed );
+		if ( null !== $embedded ) {
+			return self::is_public_ip( $embedded );
+		}
 
-			if ( null !== $embedded ) {
-				return self::is_public_ip( $embedded );
-			}
-
-			// Unspecified, loopback, unique local fc00::/7 and link-local fe80::/10, on every PHP version.
-			if ( '' === ltrim( substr( $packed, 0, 15 ), "\0" ) || 0xfc === ( ord( $packed[0] ) & 0xfe ) || ( 0xfe === ord( $packed[0] ) && 0x80 === ( ord( $packed[1] ) & 0xc0 ) ) ) {
+		// The list, not PHP's filter alone, whose ranges vary by version.
+		foreach ( self::NON_PUBLIC as $range ) {
+			if ( self::in_range( $packed, $range ) ) {
 				return false;
 			}
-		} elseif ( 100 === ord( $packed[0] ) && 64 === ( ord( $packed[1] ) & 0xc0 ) ) {
-			// Carrier-grade NAT 100.64.0.0/10.
-			return false;
 		}
 
 		return false !== filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE );
+	}
+
+	/**
+	 * Whether a packed address is inside a CIDR range of the same family.
+	 *
+	 * @param string $packed Address from inet_pton().
+	 * @param string $range  CIDR range.
+	 *
+	 * @return bool
+	 */
+	private static function in_range( $packed, $range ) {
+		list( $network, $bits ) = explode( '/', $range );
+
+		$network = (string) inet_pton( $network );
+		$bytes   = intdiv( (int) $bits, 8 );
+		$rest    = (int) $bits % 8;
+
+		if ( strlen( $network ) !== strlen( $packed ) || substr( $packed, 0, $bytes ) !== substr( $network, 0, $bytes ) ) {
+			return false;
+		}
+
+		$mask = ( 0xff << ( 8 - $rest ) ) & 0xff;
+
+		return 0 === $rest || ( ord( $packed[ $bytes ] ) & $mask ) === ( ord( $network[ $bytes ] ) & $mask );
 	}
 
 	/**
