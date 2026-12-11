@@ -34,6 +34,8 @@ class Qdrant_HTTP_Client extends GuzzleClient {
 			[
 				'base_uri'        => $config->getDomain(),
 				'http_errors'     => true,
+				// A redirect would carry the api-key header to another host.
+				'allow_redirects' => false,
 				'timeout'         => self::REQUEST_TIMEOUT,
 				'connect_timeout' => 10,
 			]

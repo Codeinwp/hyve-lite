@@ -7,6 +7,7 @@
 
 use ThemeIsle\HyveLite\DB_Table;
 use ThemeIsle\HyveLite\Ingestion_Queue;
+use ThemeIsle\HyveLite\Main;
 use ThemeIsle\HyveLite\OpenAI;
 use ThemeIsle\HyveLite\Qdrant_API;
 
@@ -1762,6 +1763,9 @@ class IngestionQueueTest extends WP_UnitTestCase {
 					return new GuzzleHttp\Promise\FulfilledPromise( $reply );
 				}
 			}
+			if ( '/collections' === $path ) {
+				return new GuzzleHttp\Promise\FulfilledPromise( new GuzzleHttp\Psr7\Response( 200, [ 'Content-Type' => 'application/json' ], wp_json_encode( [ 'result' => [ 'collections' => [ [ 'name' => Qdrant_API::COLLECTION_NAME ] ] ] ] ) ) );
+			}
 			if ( false !== strpos( $path, '/index' ) ) {
 				$indexes[] = $body['field_name'];
 				return new GuzzleHttp\Promise\FulfilledPromise( new GuzzleHttp\Psr7\Response( 200, [ 'Content-Type' => 'application/json' ], wp_json_encode( [ 'result' => [ 'status' => 'completed' ] ] ) ) );
@@ -1781,9 +1785,11 @@ class IngestionQueueTest extends WP_UnitTestCase {
 				}
 			}
 			$matches = function ( $point, $filter ) use ( &$matches ) {
-				$holds = function ( $condition ) use ( $point, &$matches ) {
+				// Fixtures are this site's points, which always carry its URL.
+				$point['payload'] += [ 'website_url' => get_site_url() ];
+				$holds             = function ( $condition ) use ( $point, &$matches ) {
 					return isset( $condition['key'] )
-						? ( $point['payload'][ $condition['key'] ] ?? null ) === $condition['match']['value']
+						? in_array( $point['payload'][ $condition['key'] ] ?? null, $condition['match']['any'] ?? [ $condition['match']['value'] ], true )
 						: $matches( $point, $condition );
 				};
 				foreach ( $filter['must'] ?? [] as $condition ) {
@@ -1837,7 +1843,9 @@ class IngestionQueueTest extends WP_UnitTestCase {
 		update_option( 'hyve_qdrant_status', 'active' );
 		// As on connect and on upgrade: every filtered field gets its index.
 		$this->assertTrue( $qdrant->ensure_payload_index() );
-		$this->assertEqualsCanonicalizing( [ 'post_id', '_hyve_ingestion_generation', '_hyve_ingestion_pending' ], $indexes );
+		$this->assertEqualsCanonicalizing( [ 'post_id', 'website_url', '_hyve_ingestion_generation', '_hyve_ingestion_pending' ], $indexes );
+		update_option( Qdrant_API::SCHEMA, Qdrant_API::SCHEMA_VERSION );
+		update_option( Qdrant_API::SITE, Qdrant_API::site_key() );
 		return $qdrant;
 	}
 
@@ -1872,6 +1880,45 @@ class IngestionQueueTest extends WP_UnitTestCase {
 		}
 		$this->assertTrue( $qdrant->delete_point( $post_id ) );
 		$this->assertCount( 0, $points );
+	}
+
+	/**
+	 * An import whose Qdrant connection is switched to another cluster before
+	 * it reveals its rows leaves them for the new cluster's migration.
+	 */
+	public function test_switch_before_the_reveal_leaves_rows_for_migration() {
+		require_once dirname( __DIR__ ) . '/fixtures/class-fake-qdrant.php';
+		$post_id  = $this->queue( 6 );
+		$points   = [];
+		$settings = Main::get_settings();
+
+		$settings['qdrant_api_key']  = 'test-key';
+		$settings['qdrant_endpoint'] = 'https://example.invalid';
+		Main::save_settings( $settings );
+		$new_server = new Hyve_Fake_Qdrant();
+		$new_client = new Qdrant_API( 'test-key', 'https://new-cluster.test' );
+		$new_server->attach( $new_client );
+		$switched = false;
+		$this->qdrant(
+			$points,
+			function ( $path, $body ) use ( &$switched, $new_client ) {
+				if ( ! $switched && false !== strpos( $path, '/delete' ) && ! empty( $body['filter']['must_not'] ) ) {
+					$switched = true;
+					$this->assertTrue( $new_client->init() );
+				}
+				return null;
+			}
+		);
+
+		$this->drain( $post_id );
+		remove_action( Qdrant_API::MIGRATE_HOOK, [ $new_client, 'migrate_data' ] );
+
+		$this->assertTrue( $switched );
+		$rows = DB_Table::instance()->get_by_status( 'processed' );
+		$this->assertNotEmpty( $rows );
+		foreach ( $rows as $row ) {
+			$this->assertSame( 'WordPress', $row->storage );
+		}
 	}
 
 	/**
