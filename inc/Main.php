@@ -622,12 +622,21 @@ class Main {
 					return $settings;
 				}
 
-				$settings['welcome_message'] = __( 'Hello! How can I help you today?', 'hyve-lite' );
-				$settings['default_message'] = __( 'Sorry, I\'m not able to help with that.', 'hyve-lite' );
-
-				return $settings;
+				return array_merge( $settings, self::get_default_labels() );
 			}
 		);
+	}
+
+	/**
+	 * Default chat texts, which the dashboard saves when they are left alone.
+	 *
+	 * @return array{welcome_message: string, default_message: string}
+	 */
+	public static function get_default_labels() {
+		return [
+			'welcome_message' => __( 'Hello! How can I help you today?', 'hyve-lite' ),
+			'default_message' => __( 'Sorry, I\'m not able to help with that.', 'hyve-lite' ),
+		];
 	}
 
 	/**
@@ -1487,6 +1496,64 @@ class Main {
 	}
 
 	/**
+	 * Settings reported in usage data with their values: enums, numbers and
+	 * toggles only, Lite's and Pro's. Anything not listed stays on the site.
+	 *
+	 * @var list<string>
+	 */
+	const USAGE_SETTINGS = [
+		'ai_mode',
+		'chat_model',
+		'similarity_score_threshold',
+		'post_row_addon_enabled',
+		'sound_enabled',
+		'show_timestamp',
+		'privacy_notice_enabled',
+		'chat_position',
+		'show_source_link',
+		'display_mode',
+		'telemetry_enabled',
+		'follow_up_questions',
+		'page_context_enabled',
+		'proactive_trigger',
+		'proactive_delay',
+		'proactive_scroll_depth',
+		'lead_capture_enabled',
+		'lead_trigger_pre_chat',
+		'lead_trigger_unanswered',
+		'lead_trigger_contact_request',
+		'lead_pre_chat_required',
+		'skills_enabled',
+	];
+
+	/**
+	 * Settings reported only as "yes"/"no" (set and changed from the default):
+	 * secrets, URLs, free text and customizations.
+	 *
+	 * @var list<string>
+	 */
+	const USAGE_FLAG_SETTINGS = [
+		'api_key',
+		'qdrant_api_key',
+		'webhook_url',
+		'system_prompt',
+		'welcome_message',
+		'default_message',
+		'display_rules',
+		'chat_name',
+		'proactive_message',
+		'lead_form_heading',
+		'lead_offer_text',
+		'lead_thanks_text',
+		'lead_already_text',
+		'lead_form_fields',
+		'predefined_questions',
+		'chat_icon',
+		'colors',
+		'skills_allowed',
+	];
+
+	/**
 	 * Get the plugin usage.
 	 *
 	 * @param mixed $data The data.
@@ -1494,23 +1561,20 @@ class Main {
 	 * @return mixed The plugin data.
 	 */
 	public function plugin_usage( $data ) {
-
 		$settings = $this->get_settings();
+		$defaults = array_merge( self::get_default_settings(), self::get_default_labels() );
+		$usage    = array_intersect_key( $settings, array_flip( self::USAGE_SETTINGS ) );
 
-		$settings['api_key']        = ! empty( $settings['api_key'] ) ? 'yes' : 'no';
-		$settings['qdrant_api_key'] = ! empty( $settings['qdrant_api_key'] ) ? 'yes' : 'no';
+		foreach ( self::USAGE_FLAG_SETTINGS as $key ) {
+			if ( ! array_key_exists( $key, $settings ) ) {
+				continue;
+			}
 
-		if ( isset( $settings['qdrant_endpoint'] ) ) {
-			unset( $settings['qdrant_endpoint'] );
+			$customized    = ! empty( $settings[ $key ] ) && ( ! array_key_exists( $key, $defaults ) || $settings[ $key ] !== $defaults[ $key ] );
+			$usage[ $key ] = $customized ? 'yes' : 'no';
 		}
 
-		// We no longer use assistant_id but in case the setting exists,
-		// it is private and we omit it from the usage data.
-		if ( isset( $settings['assistant_id'] ) ) {
-			unset( $settings['assistant_id'] );
-		}
-
-		$data['settings'] = $settings;
+		$data['settings'] = $usage;
 		$data['stats']    = $this->get_stats();
 
 		return $data;
