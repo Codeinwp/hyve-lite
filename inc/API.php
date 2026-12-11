@@ -1406,7 +1406,7 @@ class API extends BaseAPI {
 				'ID'        => $post_id,
 				'title'     => html_entity_decode( get_the_title( $post_id ), ENT_QUOTES, 'UTF-8' ),
 				'date'      => get_the_date( 'c', $post_id ),
-				'thread'    => get_post_meta( $post_id, '_hyve_thread_data', true ),
+				'thread'    => Threads::sanitize_transcript( get_post_meta( $post_id, '_hyve_thread_data', true ) ),
 				'thread_id' => get_post_meta( $post_id, '_hyve_thread_id', true ),
 				'lead_id'   => (int) get_post_meta( $post_id, '_hyve_lead_id', true ),
 			];
@@ -3191,6 +3191,7 @@ class API extends BaseAPI {
 
 		if ( is_wp_error( $prepared ) ) {
 			$error_data = $prepared->get_error_data();
+			$error      = $this->get_error_message( $prepared );
 
 			$this->record_chat_failure(
 				(string) $request->get_param( 'thread_id' ),
@@ -3198,13 +3199,15 @@ class API extends BaseAPI {
 				(string) $request->get_param( 'message' ),
 				(bool) $request->get_param( 'is_test' ),
 				(string) $prepared->get_error_code(),
-				$this->get_error_message( $prepared ),
+				$error,
 				is_array( $error_data ) && ! empty( $error_data['categories'] ) && is_array( $error_data['categories'] ) ? $error_data['categories'] : []
 			);
 
 			return rest_ensure_response(
 				[
-					'error' => $this->get_error_message( $prepared ),
+					// The widget renders this as HTML, so the default message is
+					// escaped as on the other paths that send it.
+					'error' => 'kb_empty' === $prepared->get_error_code() ? esc_html( $error ) : $error,
 					'code'  => $prepared->get_error_code(),
 				]
 			);
@@ -3335,7 +3338,7 @@ class API extends BaseAPI {
 
 			return rest_ensure_response(
 				[
-					'error' => (string) Main::get_settings()['default_message'],
+					'error' => esc_html( Main::get_settings()['default_message'] ),
 					'code'  => 'kb_empty',
 				]
 			);

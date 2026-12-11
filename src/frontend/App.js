@@ -1176,7 +1176,8 @@ class App {
 			const welcomeMessage = window.hyveClient.welcome;
 
 			setTimeout( () => {
-				this.add( welcomeMessage, 'bot' );
+				// A setting, not a reply: shown as text, never parsed as HTML.
+				this.add( this.sanitize( welcomeMessage ), 'bot' );
 				this.addSuggestions();
 				this.maybeShowPreChatGate();
 			}, 1000 );
@@ -2103,7 +2104,7 @@ class App {
 		// Add welcome message if configured
 		if ( window.hyveClient.welcome && '' !== window.hyveClient.welcome ) {
 			setTimeout( () => {
-				this.add( window.hyveClient.welcome, 'bot' );
+				this.add( this.sanitize( window.hyveClient.welcome ), 'bot' );
 				this.addSuggestions();
 				this.maybeShowPreChatGate();
 			}, 500 );
