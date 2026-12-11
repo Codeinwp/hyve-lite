@@ -56,6 +56,15 @@ class Hyve_Connect {
 	const PATH_QUOTA = 'hyve/quota';
 
 	/**
+	 * The longest chat message the platform accepts, in characters.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var int
+	 */
+	public const MAX_MESSAGE_LENGTH = 4000;
+
+	/**
 	 * The per-site token option key for `wp_options`. Free sites have no license
 	 * key, so this random token is the secret that binds this site's identity on
 	 * the platform. Persisted (not autoloaded) and never sent to the front end.

@@ -803,6 +803,7 @@ class Main {
 				'soundEnabled'  => boolval( $settings['sound_enabled'] ?? true ),
 				'showTimestamp' => boolval( $settings['show_timestamp'] ?? true ),
 				'chatPosition'  => 'left' === ( $settings['chat_position'] ?? 'right' ) ? 'left' : 'right',
+				'messageLimit'  => API::max_message_length(),
 				'privacyNotice' => [
 					'enabled' => boolval( $settings['privacy_notice_enabled'] ?? false ),
 					/**
