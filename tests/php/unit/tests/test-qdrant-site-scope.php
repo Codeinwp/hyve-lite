@@ -788,6 +788,60 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A create request that fails after Qdrant created the collection still
+	 * leaves the reset due.
+	 */
+	public function test_reset_stays_due_when_create_reports_an_error() {
+		$this->seed( 10, 'First.' );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$this->server->collections = [];
+		$this->server->fail        = [ 'PUT /collections/hyve' => [ 500, 'timeout' ] ];
+		$this->server->before      = function ( $method, $path ) {
+			if ( 'PUT' === $method && '/collections/hyve' === $path ) {
+				$this->server->collections[ Qdrant_API::COLLECTION_NAME ] = [
+					'points'  => [],
+					'indexes' => [],
+				];
+			}
+		};
+
+		$this->assertWPError( $this->qdrant->init() );
+
+		$this->server->fail   = [];
+		$this->server->before = null;
+		$this->assertTrue( $this->qdrant->init() );
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'First.' ], $this->contents_of( get_site_url() ) );
+	}
+
+	/**
+	 * A failed switch to another empty cluster keeps the working cluster's
+	 * own pending reset.
+	 */
+	public function test_failed_switch_keeps_the_pending_reset_of_the_working_cluster() {
+		$this->seed( 10, 'First.' );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$this->server->collections = [];
+		$this->server->fail        = [ 'POST /points/delete' => [ 500, 'boom' ] ];
+		$this->assertWPError( $this->qdrant->init() );
+		$this->server->fail = [];
+
+		$new_server              = new Hyve_Fake_Qdrant();
+		$new_server->collections = [];
+		$new_server->fail        = [ 'POST /points/delete' => [ 500, 'boom' ] ];
+		$new_client              = new Qdrant_API( 'test-key', 'https://new-cluster.test' );
+		$new_server->attach( $new_client );
+		$this->assertWPError( $new_client->init() );
+		remove_action( Qdrant_API::MIGRATE_HOOK, [ $new_client, 'migrate_data' ] );
+
+		$this->assertTrue( $this->qdrant->init() );
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'First.' ], $this->contents_of( get_site_url() ) );
+	}
+
+	/**
 	 * An error stored by an earlier version, raw reply included, is shown
 	 * as fixed text in the migration status.
 	 */
