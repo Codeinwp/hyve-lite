@@ -736,28 +736,30 @@ class DB_Table {
 	}
 
 	/**
-	 * Mark uploaded rows as stored in Qdrant, only while the Qdrant connection
-	 * is still the one they were uploaded on. One statement, so a reconnect
-	 * that resets storage cannot land between the check and the write.
+	 * Mark uploaded rows as stored in Qdrant, only while the connection and
+	 * cluster they were uploaded to are still the current ones. One
+	 * statement, so a reconnect that resets storage cannot land between the
+	 * check and the write.
 	 *
 	 * @since 2.1.0
 	 *
 	 * @param array<int> $ids        Row IDs.
 	 * @param string     $connection Connection ID the upload ran on.
+	 * @param string     $target     Cluster the upload went to (Qdrant_API::client_target()).
 	 *
 	 * @return int Rows marked.
 	 */
-	public function mark_uploaded( array $ids, string $connection ): int {
+	public function mark_uploaded( array $ids, string $connection, string $target ): int {
 		global $wpdb;
 
 		$ids = array_values( array_unique( array_filter( array_map( 'intval', $ids ) ) ) );
 
-		if ( empty( $ids ) || '' === $connection ) {
+		if ( empty( $ids ) ) {
 			return 0;
 		}
 
 		$list   = implode( ',', $ids );
-		$marked = (int) $wpdb->query( $wpdb->prepare( "UPDATE %i SET storage = %s WHERE storage = %s AND id IN ($list) AND EXISTS ( SELECT 1 FROM %i WHERE option_name = %s AND option_value = %s )", $this->table_name, 'Qdrant', 'WordPress', $wpdb->options, Qdrant_API::CONNECTION, $connection ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Integer IDs.
+		$marked = (int) $wpdb->query( $wpdb->prepare( "UPDATE %i SET storage = %s WHERE storage = %s AND id IN ($list) AND ", $this->table_name, 'Qdrant', 'WordPress' ) . $this->qdrant_current( $connection, $target ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared -- Integer IDs; the condition is prepared.
 
 		foreach ( $ids as $id ) {
 			$this->delete_cache( 'entry_' . $id );
@@ -771,7 +773,50 @@ class DB_Table {
 	}
 
 	/**
-	 * Text of the processed chunks of some sources.
+	 * SQL storage value for rows uploaded on a connection: Qdrant while that
+	 * connection and cluster are current, else WordPress, so a migration
+	 * uploads them to the current one.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string $connection Connection ID the upload ran on.
+	 * @param string $target     Cluster the upload went to.
+	 *
+	 * @return string
+	 */
+	public function qdrant_storage_sql( string $connection, string $target ): string {
+		return 'IF( ' . $this->qdrant_current( $connection, $target ) . ", 'Qdrant', 'WordPress' )";
+	}
+
+	/**
+	 * SQL condition: the Qdrant connection is this one and the recorded
+	 * cluster is this one. A connection made before clusters were recorded
+	 * has none, which matches.
+	 *
+	 * @param string $connection Connection ID.
+	 * @param string $target     Cluster.
+	 *
+	 * @return string
+	 */
+	private function qdrant_current( string $connection, string $target ): string {
+		global $wpdb;
+
+		return (string) $wpdb->prepare(
+			'( %s <> %s AND EXISTS ( SELECT 1 FROM %i WHERE option_name = %s AND option_value = %s ) AND NOT EXISTS ( SELECT 1 FROM %i WHERE option_name = %s AND option_value <> %s ) )',
+			$connection,
+			'',
+			$wpdb->options,
+			Qdrant_API::CONNECTION,
+			$connection,
+			$wpdb->options,
+			Qdrant_API::TARGET,
+			$target
+		);
+	}
+
+	/**
+	 * Text of the processed and staged chunks of some sources. Staged rows
+	 * count: an import reveals them in Qdrant before promoting them here.
 	 *
 	 * @since 2.1.0
 	 *
@@ -779,7 +824,7 @@ class DB_Table {
 	 *
 	 * @return array<object{post_id: string, post_content: string}>
 	 */
-	public function get_processed_contents( array $post_ids ) {
+	public function get_chunk_contents( array $post_ids ) {
 		global $wpdb;
 
 		$ids = array_values( array_unique( array_filter( array_map( 'intval', $post_ids ) ) ) );
@@ -790,7 +835,7 @@ class DB_Table {
 
 		$list = implode( ',', $ids );
 
-		return $wpdb->get_results( $wpdb->prepare( "SELECT post_id, post_content FROM %i WHERE post_status = %s AND post_id IN ($list)", $this->table_name, 'processed' ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Integer IDs.
+		return $wpdb->get_results( $wpdb->prepare( "SELECT post_id, post_content FROM %i WHERE post_status IN ( %s, %s ) AND post_id IN ($list)", $this->table_name, 'processed', 'staging' ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Integer IDs.
 	}
 
 	/**
@@ -2792,11 +2837,14 @@ class DB_Table {
 
 		$embeddings = reset( $embeddings );
 		$embeddings = $embeddings->embedding;
-		$storage    = 'WordPress';
+		$data       = [ 'storage' => 'WordPress' ];
 
 		if ( Qdrant_API::is_active() ) {
+			$connection = Qdrant_API::connection_id();
+			$qdrant     = Qdrant_API::instance();
+
 			try {
-				$success = Qdrant_API::instance()->add_point(
+				$success = $qdrant->add_point(
 					$embeddings,
 					[
 						'post_id'      => $post->post_id,
@@ -2806,8 +2854,6 @@ class DB_Table {
 						'website_url'  => get_site_url(),
 					]
 				);
-
-				$storage = 'Qdrant';
 			} catch ( \Exception $e ) {
 				$success = new \WP_Error( 'qdrant_error', $e->getMessage() );
 			}
@@ -2816,17 +2862,22 @@ class DB_Table {
 				$this->handle_processing_failure( $id, (int) $post->post_id, $success, $allow_retry );
 				return $success;
 			}
-		}
 
-		$embeddings = wp_json_encode( $embeddings );
+			// Marked while not yet processed, and only for the connection and
+			// cluster it went to; otherwise the migration uploads it.
+			$data = [];
+
+			if ( true === $success ) {
+				$this->mark_uploaded( [ $id ], $connection, $qdrant->client_target() );
+			}
+		}
 
 		$this->update(
 			$id,
-			[
-				'embeddings'      => $embeddings,
+			$data + [
+				'embeddings'      => wp_json_encode( $embeddings ),
 				'embedding_model' => OpenAI::EMBEDDING_MODEL,
 				'post_status'     => 'processed',
-				'storage'         => $storage,
 			]
 		);
 

@@ -72,9 +72,13 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 	 * Tear down.
 	 */
 	protected function tearDown(): void {
+		remove_filter( 'pre_http_request', [ $this, 'embeddings_response' ] );
+		$openai = new ReflectionProperty( \ThemeIsle\HyveLite\OpenAI::class, 'instance' );
+		$openai->setAccessible( true );
+		$openai->setValue( null, null );
 		remove_action( Qdrant_API::MIGRATE_HOOK, [ $this->qdrant, 'migrate_data' ] );
 		$this->set_singleton( null );
-		foreach ( [ 'hyve_qdrant_status', 'hyve_qdrant_migration', Qdrant_API::ERROR_OPTION_KEY, Qdrant_API::MIGRATE_RETRY_AT, Qdrant_API::MIGRATE_LOCK, Qdrant_API::CONNECTION, Qdrant_API::SCHEMA, Qdrant_API::SITE, Qdrant_API::UPGRADE_RETRY_AT, 'hyve_settings' ] as $option ) {
+		foreach ( [ 'hyve_qdrant_status', 'hyve_qdrant_migration', Qdrant_API::ERROR_OPTION_KEY, Qdrant_API::MIGRATE_RETRY_AT, Qdrant_API::MIGRATE_LOCK, Qdrant_API::CONNECTION, Qdrant_API::SCHEMA, Qdrant_API::SITE, Qdrant_API::TARGET, Qdrant_API::UPGRADE_RETRY_AT, 'hyve_settings' ] as $option ) {
 			delete_option( $option );
 		}
 		wp_clear_scheduled_hook( Qdrant_API::MIGRATE_HOOK );
@@ -675,6 +679,171 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 			$this->assertSame( 'Qdrant', $this->storage_of( $row ) );
 			$this->assertSame( 'https://qdrant.test', Main::get_settings()['qdrant_endpoint'] );
 		}
+	}
+
+	/**
+	 * A worker that runs while a switch is resetting storage, before the new
+	 * cluster is recorded, does not mark rows for the old one.
+	 */
+	public function test_worker_during_a_switch_does_not_mark_rows() {
+		$row = $this->seed( 10, 'First.', 'WordPress' );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$new_server = new Hyve_Fake_Qdrant();
+		$new_client = new Qdrant_API( 'test-key', 'https://new-cluster.test' );
+		$new_server->attach( $new_client );
+		$fired  = false;
+		$worker = function ( $query ) use ( &$fired ) {
+			if ( ! $fired && preg_match( '/^\s*(UPDATE|INSERT)/i', $query ) && false !== strpos( $query, Qdrant_API::SCHEMA ) ) {
+				$fired = true;
+				$this->qdrant->migrate_data();
+			}
+			return $query;
+		};
+		add_filter( 'query', $worker );
+
+		try {
+			$this->assertTrue( $new_client->init() );
+		} finally {
+			remove_filter( 'query', $worker );
+			remove_action( Qdrant_API::MIGRATE_HOOK, [ $new_client, 'migrate_data' ] );
+		}
+
+		$this->assertTrue( $fired );
+		$this->assertSame( 'WordPress', $this->storage_of( $row ) );
+	}
+
+	/**
+	 * Direct indexing that uploads while a switch happens leaves its row for
+	 * the new cluster's migration.
+	 */
+	public function test_switch_during_direct_indexing_leaves_the_row_for_migration() {
+		$this->fake_embeddings();
+		$id = $this->table->insert(
+			[
+				'post_id'      => 10,
+				'post_title'   => 'Title 10',
+				'post_content' => 'First.',
+				'token_count'  => 10,
+				'post_status'  => 'scheduled',
+				'storage'      => 'WordPress',
+			]
+		);
+		$this->save_endpoint( 'https://qdrant.test' );
+		$new_server = new Hyve_Fake_Qdrant();
+		$new_client = new Qdrant_API( 'test-key', 'https://new-cluster.test' );
+		$new_server->attach( $new_client );
+
+		$this->server->before = function ( $method, $path ) use ( $new_client ) {
+			if ( 'PUT' === $method && '/collections/hyve/points' === $path ) {
+				$this->server->before = null;
+				$this->assertTrue( $new_client->init() );
+			}
+		};
+
+		$this->assertTrue( $this->table->process_post( $id, false ) );
+		$this->assertSame( 'processed', $this->table->get( $id )->post_status );
+		$this->assertSame( 'WordPress', $this->storage_of( $id ) );
+
+		$this->set_singleton( $new_client );
+		$new_client->migrate_data();
+		remove_action( Qdrant_API::MIGRATE_HOOK, [ $new_client, 'migrate_data' ] );
+
+		$this->assertSame( [ 'First.' ], array_column( $new_server->payloads(), 'post_content' ) );
+	}
+
+	/**
+	 * Saving settings again after the cluster lost its collection uploads
+	 * every chunk to the new, empty one.
+	 */
+	public function test_resave_after_the_collection_was_lost_uploads_every_chunk() {
+		$this->seed( 10, 'First.' );
+		$this->seed( 11, 'Second.' );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$this->server->collections = [];
+
+		$this->assertTrue( $this->qdrant->init() );
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'First.', 'Second.' ], $this->contents_of( get_site_url() ) );
+	}
+
+	/**
+	 * The same cluster stored with different host case is not a switch.
+	 */
+	public function test_resave_with_a_differently_cased_host_is_not_a_switch() {
+		$row = $this->seed( 10, 'Kept.' );
+		$this->point( 10, 'Kept.', get_site_url() );
+		$this->save_endpoint( 'https://Qdrant.Test' );
+
+		$this->assertTrue( $this->qdrant->init() );
+
+		$this->assertSame( [], $this->server->requests_to( 'POST', '/points/delete' ) );
+		$this->assertSame( 'Qdrant', $this->storage_of( $row ) );
+	}
+
+	/**
+	 * Between the remote prune and the local promotion of an import, chat
+	 * still finds the published generation.
+	 */
+	public function test_chat_serves_a_published_generation_before_local_promotion() {
+		$this->seed( 5, 'Old text QUOKKA.' );
+		$this->table->insert(
+			[
+				'post_id'      => 5,
+				'post_title'   => 'Title 5',
+				'post_content' => 'New text QUOKKA.',
+				'embeddings'   => wp_json_encode( [ 1.0, 0.0, 0.0 ] ),
+				'token_count'  => 10,
+				'post_status'  => 'staging',
+				'storage'      => 'WordPress',
+			]
+		);
+		$this->seed_padding();
+		$this->point( 5, 'New text QUOKKA.', get_site_url() );
+
+		$context = API::instance()->search_knowledge_base( [ 1.0, 0.0, 0.0 ], 0.3, 2000 );
+
+		$this->assertStringContainsString( 'New text', $context );
+	}
+
+	/**
+	 * Answer OpenAI embeddings requests with a fixed vector.
+	 *
+	 * @return void
+	 */
+	private function fake_embeddings() {
+		$property = new ReflectionProperty( \ThemeIsle\HyveLite\OpenAI::class, 'instance' );
+		$property->setAccessible( true );
+		$property->setValue( null, new \ThemeIsle\HyveLite\OpenAI( 'scope-test-key' ) );
+		delete_transient( 'hyve_rate_' . hash( 'sha256', 'scope-test-key:embeddings' ) );
+		add_filter( 'pre_http_request', [ $this, 'embeddings_response' ], 10, 3 );
+	}
+
+	/**
+	 * Fixed embeddings for every input.
+	 *
+	 * @param mixed                $pre  Previous result.
+	 * @param array<string, mixed> $args Request arguments.
+	 * @param string               $url  Request URL.
+	 *
+	 * @return array<string, mixed>
+	 */
+	public function embeddings_response( $pre, $args, $url ) {
+		$input = json_decode( (string) ( $args['body'] ?? '{}' ), true );
+		$data  = [];
+
+		foreach ( array_keys( (array) ( $input['input'] ?? [ '' ] ) ) as $index ) {
+			$data[] = [
+				'index'     => $index,
+				'embedding' => [ 1.0, 0.0, 0.0 ],
+			];
+		}
+
+		return [
+			'response' => [ 'code' => 200 ],
+			'headers'  => [],
+			'body'     => (string) wp_json_encode( [ 'data' => $data ] ),
+		];
 	}
 
 	/**

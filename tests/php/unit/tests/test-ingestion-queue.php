@@ -7,6 +7,7 @@
 
 use ThemeIsle\HyveLite\DB_Table;
 use ThemeIsle\HyveLite\Ingestion_Queue;
+use ThemeIsle\HyveLite\Main;
 use ThemeIsle\HyveLite\OpenAI;
 use ThemeIsle\HyveLite\Qdrant_API;
 
@@ -1762,6 +1763,9 @@ class IngestionQueueTest extends WP_UnitTestCase {
 					return new GuzzleHttp\Promise\FulfilledPromise( $reply );
 				}
 			}
+			if ( '/collections' === $path ) {
+				return new GuzzleHttp\Promise\FulfilledPromise( new GuzzleHttp\Psr7\Response( 200, [ 'Content-Type' => 'application/json' ], wp_json_encode( [ 'result' => [ 'collections' => [ [ 'name' => Qdrant_API::COLLECTION_NAME ] ] ] ] ) ) );
+			}
 			if ( false !== strpos( $path, '/index' ) ) {
 				$indexes[] = $body['field_name'];
 				return new GuzzleHttp\Promise\FulfilledPromise( new GuzzleHttp\Psr7\Response( 200, [ 'Content-Type' => 'application/json' ], wp_json_encode( [ 'result' => [ 'status' => 'completed' ] ] ) ) );
@@ -1876,6 +1880,45 @@ class IngestionQueueTest extends WP_UnitTestCase {
 		}
 		$this->assertTrue( $qdrant->delete_point( $post_id ) );
 		$this->assertCount( 0, $points );
+	}
+
+	/**
+	 * An import whose Qdrant connection is switched to another cluster before
+	 * it reveals its rows leaves them for the new cluster's migration.
+	 */
+	public function test_switch_before_the_reveal_leaves_rows_for_migration() {
+		require_once dirname( __DIR__ ) . '/fixtures/class-fake-qdrant.php';
+		$post_id  = $this->queue( 6 );
+		$points   = [];
+		$settings = Main::get_settings();
+
+		$settings['qdrant_api_key']  = 'test-key';
+		$settings['qdrant_endpoint'] = 'https://example.invalid';
+		Main::save_settings( $settings );
+		$new_server = new Hyve_Fake_Qdrant();
+		$new_client = new Qdrant_API( 'test-key', 'https://new-cluster.test' );
+		$new_server->attach( $new_client );
+		$switched = false;
+		$this->qdrant(
+			$points,
+			function ( $path, $body ) use ( &$switched, $new_client ) {
+				if ( ! $switched && false !== strpos( $path, '/delete' ) && ! empty( $body['filter']['must_not'] ) ) {
+					$switched = true;
+					$this->assertTrue( $new_client->init() );
+				}
+				return null;
+			}
+		);
+
+		$this->drain( $post_id );
+		remove_action( Qdrant_API::MIGRATE_HOOK, [ $new_client, 'migrate_data' ] );
+
+		$this->assertTrue( $switched );
+		$rows = DB_Table::instance()->get_by_status( 'processed' );
+		$this->assertNotEmpty( $rows );
+		foreach ( $rows as $row ) {
+			$this->assertSame( 'WordPress', $row->storage );
+		}
 	}
 
 	/**

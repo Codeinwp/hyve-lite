@@ -624,8 +624,11 @@ class Ingestion_Queue {
 		// beats a gap in answers.
 		// Both writes are safe to repeat, so a database hiccup here is retried
 		// rather than discarding a fully embedded import.
-		$ids     = implode( ',', array_map( 'intval', $job['row_ids'] ) );
-		$updated = $wpdb->query( $wpdb->prepare( 'UPDATE %i SET post_status = %s, storage = %s WHERE post_id = %d AND post_status = %s', $table->table_name, 'processed', $qdrant ? 'Qdrant' : 'WordPress', $post_id, 'staging' ) );
+		$ids = implode( ',', array_map( 'intval', $job['row_ids'] ) );
+		// Qdrant only for the connection and cluster the upload went to; after
+		// a reconnect the migration uploads the rows to the current one.
+		$storage = $qdrant ? $table->qdrant_storage_sql( (string) ( $job['qdrant_connection'] ?? '' ), Qdrant_API::instance()->client_target() ) : "'WordPress'";
+		$updated = $wpdb->query( $wpdb->prepare( 'UPDATE %i SET post_status = %s, storage = ', $table->table_name, 'processed' ) . $storage . $wpdb->prepare( ' WHERE post_id = %d AND post_status = %s', $post_id, 'staging' ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Both parts and the storage value are prepared.
 		if ( false === $updated ) {
 			return new \WP_Error( 'publish_storage_error', __( 'The replacement index could not be saved.', 'hyve-lite' ) );
 		}

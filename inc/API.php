@@ -716,12 +716,15 @@ class API extends BaseAPI {
 			}
 		}
 
-		if ( Hyve_Connect::MODE_SELF === $mode && ( ! empty( $updated['qdrant_api_key'] ) || ! empty( $updated['qdrant_endpoint'] ) ) ) {
-			if ( empty( $settings['qdrant_api_key'] ) || empty( $settings['qdrant_endpoint'] ) ) {
-				return $this->settings_response( [ 'error' => __( 'Both the Qdrant API key and the endpoint are required to connect.', 'hyve-lite' ) ] );
-			}
+		$connect_qdrant = Hyve_Connect::MODE_SELF === $mode && ( ! empty( $updated['qdrant_api_key'] ) || ! empty( $updated['qdrant_endpoint'] ) );
 
-			// Scheme, host and port only, checked before any request (Codeinwp/hyve#413).
+		if ( $connect_qdrant && ( empty( $settings['qdrant_api_key'] ) || empty( $settings['qdrant_endpoint'] ) ) ) {
+			return $this->settings_response( [ 'error' => __( 'Both the Qdrant API key and the endpoint are required to connect.', 'hyve-lite' ) ] );
+		}
+
+		// Scheme, host and port only, checked before any request and on every
+		// save, as a later disconnect uses the stored value (Codeinwp/hyve#413).
+		if ( $connect_qdrant || ! empty( $updated['qdrant_endpoint'] ) ) {
 			$endpoint = Qdrant_Endpoint::normalize( $settings['qdrant_endpoint'] );
 
 			$allowed = is_wp_error( $endpoint ) ? true : Qdrant_Endpoint::check_address( $endpoint );
@@ -735,7 +738,9 @@ class API extends BaseAPI {
 			}
 
 			$settings['qdrant_endpoint'] = $endpoint;
+		}
 
+		if ( $connect_qdrant ) {
 			$qdrant = new Qdrant_API( $settings['qdrant_api_key'], $settings['qdrant_endpoint'] );
 			$init   = $qdrant->init();
 
@@ -2018,7 +2023,7 @@ class API extends BaseAPI {
 		// storage modes: a point left by a delete Qdrant missed is never used.
 		$local = [];
 
-		foreach ( $this->table->get_processed_contents( array_column( $points, 'post_id' ) ) as $row ) {
+		foreach ( $this->table->get_chunk_contents( array_column( $points, 'post_id' ) ) as $row ) {
 			$local[ self::candidate_key( (int) $row->post_id, (string) $row->post_content ) ] = true;
 		}
 
