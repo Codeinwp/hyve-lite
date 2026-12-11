@@ -211,23 +211,25 @@ class PluginUsageTest extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Allowlisted settings keep their values and types.
+	 * Allowlisted settings keep their values and types; others are left out.
 	 */
 	public function test_allowlisted_settings_keep_their_values() {
 		Main::save_settings(
 			[
-				'ai_mode'              => 'self_hosted',
-				'chat_model'           => 'gpt-5.4-mini',
-				'display_mode'         => 'manual',
-				'sound_enabled'        => false,
-				'lead_capture_enabled' => true,
-				'proactive_delay'      => 15,
+				'ai_mode'                 => 'self_hosted',
+				'chat_model'              => 'gpt-5.4-mini',
+				'display_mode'            => 'manual',
+				'sound_enabled'           => false,
+				'lead_capture_enabled'    => true,
+				'proactive_delay'         => 15,
+				'some_extension_settings' => 'private',
 			]
 		);
 
 		$payload  = $this->payload();
 		$settings = $payload['settings'];
 
+		$this->assertArrayNotHasKey( 'some_extension_settings', $settings );
 		$this->assertSame( 'self_hosted', $settings['ai_mode'] );
 		$this->assertSame( 'gpt-5.4-mini', $settings['chat_model'] );
 		$this->assertSame( 'manual', $settings['display_mode'] );
@@ -238,11 +240,24 @@ class PluginUsageTest extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Without Pro, the payload is exactly Lite's reportable keys.
+	 * Without Pro's defaults (Pro deactivated), its leftover settings are still
+	 * flagged and unknown keys left out.
 	 */
 	public function test_lite_only_payload_keys() {
-		Main::save_settings( [ 'chat_model' => 'gpt-5.4-mini' ] );
+		Main::save_settings(
+			[
+				'chat_model'              => 'gpt-5.4-mini',
+				'welcome_message'         => 'Hi there!',
+				'system_prompt'           => 'Answer briefly.',
+				'some_extension_settings' => 'private',
+			]
+		);
 
+		$settings = $this->payload()['settings'];
+
+		$this->assertSame( 'yes', $settings['welcome_message'] );
+		$this->assertSame( 'yes', $settings['system_prompt'] );
+		$this->assertSame( 'no', $settings['default_message'] );
 		$this->assertEqualsCanonicalizing(
 			[
 				'ai_mode',
@@ -261,8 +276,67 @@ class PluginUsageTest extends WP_UnitTestCase {
 				'welcome_message',
 				'default_message',
 				'display_rules',
+				'system_prompt',
 			],
-			array_keys( $this->payload()['settings'] )
+			array_keys( $settings )
 		);
+	}
+
+	/**
+	 * Default texts saved in the admin's language read "no" when the payload is
+	 * built in another site language.
+	 */
+	public function test_default_texts_saved_in_another_language_read_no() {
+		Main::save_settings(
+			[
+				'welcome_message' => 'Hello! How can I help you today?',
+				'default_message' => 'Sorry, I\'m not able to help with that.',
+			]
+		);
+
+		// The site runs in German; the locale switcher (priority 10) still wins when switched.
+		add_filter( 'locale', [ $this, 'german_locale' ], 5 );
+		add_filter( 'determine_locale', [ $this, 'german_locale' ], 5 );
+		add_filter( 'gettext', [ $this, 'german_labels' ], 10, 3 );
+
+		$settings = $this->payload()['settings'];
+
+		remove_filter( 'locale', [ $this, 'german_locale' ], 5 );
+		remove_filter( 'determine_locale', [ $this, 'german_locale' ], 5 );
+		remove_filter( 'gettext', [ $this, 'german_labels' ] );
+
+		$this->assertSame( 'no', $settings['welcome_message'] );
+		$this->assertSame( 'no', $settings['default_message'] );
+	}
+
+	/**
+	 * Locale filter: German.
+	 *
+	 * @return string
+	 */
+	public function german_locale() {
+		return 'de_DE';
+	}
+
+	/**
+	 * Gettext filter: German default texts while the locale is German.
+	 *
+	 * @param string $translation Translated text.
+	 * @param string $text        Original text.
+	 * @param string $domain      Text domain.
+	 *
+	 * @return string
+	 */
+	public function german_labels( $translation, $text, $domain ) {
+		$labels = [
+			'Hello! How can I help you today?'        => 'Hallo! Wie kann ich helfen?',
+			'Sorry, I\'m not able to help with that.' => 'Leider kann ich dabei nicht helfen.',
+		];
+
+		if ( 'hyve-lite' !== $domain || 'de_DE' !== determine_locale() || ! isset( $labels[ $text ] ) ) {
+			return $translation;
+		}
+
+		return $labels[ $text ];
 	}
 }

@@ -1562,21 +1562,53 @@ class Main {
 	 */
 	public function plugin_usage( $data ) {
 		$settings = $this->get_settings();
-		$defaults = array_merge( self::get_default_settings(), self::get_default_labels() );
 		$usage    = array_intersect_key( $settings, array_flip( self::USAGE_SETTINGS ) );
+		$flagged  = array_intersect_key( $settings, array_flip( self::USAGE_FLAG_SETTINGS ) );
+		$changed  = self::changed_from_defaults( array_filter( $flagged ) );
 
-		foreach ( self::USAGE_FLAG_SETTINGS as $key ) {
-			if ( ! array_key_exists( $key, $settings ) ) {
-				continue;
-			}
-
-			$customized    = ! empty( $settings[ $key ] ) && ( ! array_key_exists( $key, $defaults ) || $settings[ $key ] !== $defaults[ $key ] );
-			$usage[ $key ] = $customized ? 'yes' : 'no';
-		}
-
-		$data['settings'] = $usage;
+		$data['settings'] = array_merge(
+			$usage,
+			array_fill_keys( array_keys( $flagged ), 'no' ),
+			array_fill_keys( array_keys( $changed ), 'yes' )
+		);
 		$data['stats']    = $this->get_stats();
 
 		return $data;
+	}
+
+	/**
+	 * Drop the values equal to their default in any installed language: the
+	 * dashboard saves default texts in the admin's language, which can differ
+	 * from the one this runs in.
+	 *
+	 * @param array<string, mixed> $values Setting values.
+	 *
+	 * @return array<string, mixed> The values that differ from every default.
+	 */
+	private static function changed_from_defaults( $values ) {
+		$locales = array_unique( array_merge( [ determine_locale(), 'en_US' ], get_available_languages() ) );
+
+		foreach ( $locales as $locale ) {
+			if ( empty( $values ) ) {
+				break;
+			}
+
+			$switched = switch_to_locale( $locale );
+			$defaults = array_merge( self::get_default_settings(), self::get_default_labels() );
+
+			if ( $switched ) {
+				restore_previous_locale();
+			}
+
+			$values = array_filter(
+				$values,
+				function ( $value, $key ) use ( $defaults ) {
+					return ! array_key_exists( $key, $defaults ) || $value !== $defaults[ $key ];
+				},
+				ARRAY_FILTER_USE_BOTH
+			);
+		}
+
+		return $values;
 	}
 }
