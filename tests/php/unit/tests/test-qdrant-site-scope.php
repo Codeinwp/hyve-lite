@@ -78,7 +78,7 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 		$openai->setValue( null, null );
 		remove_action( Qdrant_API::MIGRATE_HOOK, [ $this->qdrant, 'migrate_data' ] );
 		$this->set_singleton( null );
-		foreach ( [ 'hyve_qdrant_status', 'hyve_qdrant_migration', Qdrant_API::ERROR_OPTION_KEY, Qdrant_API::MIGRATE_RETRY_AT, Qdrant_API::MIGRATE_LOCK, Qdrant_API::CONNECTION, Qdrant_API::SCHEMA, Qdrant_API::SITE, Qdrant_API::TARGET, Qdrant_API::UPGRADE_RETRY_AT, 'hyve_settings' ] as $option ) {
+		foreach ( [ 'hyve_qdrant_status', 'hyve_qdrant_migration', Qdrant_API::ERROR_OPTION_KEY, Qdrant_API::MIGRATE_RETRY_AT, Qdrant_API::MIGRATE_LOCK, Qdrant_API::CONNECTION, Qdrant_API::SCHEMA, Qdrant_API::SITE, Qdrant_API::TARGET, Qdrant_API::RESET_PENDING, Qdrant_API::UPGRADE_RETRY_AT, 'hyve_settings' ] as $option ) {
 			delete_option( $option );
 		}
 		wp_clear_scheduled_hook( Qdrant_API::MIGRATE_HOOK );
@@ -765,6 +765,45 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 		$this->qdrant->migrate_data();
 
 		$this->assertSame( [ 'First.', 'Second.' ], $this->contents_of( get_site_url() ) );
+	}
+
+	/**
+	 * A recreated collection stays due for its reset until one completes:
+	 * a clean-up that fails once does not leave every row marked for it.
+	 */
+	public function test_failed_reset_after_a_lost_collection_is_retried() {
+		$this->seed( 10, 'First.' );
+		$this->seed( 11, 'Second.' );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$this->server->collections = [];
+		$this->server->fail        = [ 'POST /points/delete' => [ 500, 'boom' ] ];
+
+		$this->assertWPError( $this->qdrant->init() );
+
+		$this->server->fail = [];
+		$this->assertTrue( $this->qdrant->init() );
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'First.', 'Second.' ], $this->contents_of( get_site_url() ) );
+	}
+
+	/**
+	 * An error stored by an earlier version, raw reply included, is shown
+	 * as fixed text in the migration status.
+	 */
+	public function test_migration_status_never_shows_a_stored_raw_error() {
+		$this->seed( 10, 'First.', 'WordPress' );
+		update_option(
+			Qdrant_API::ERROR_OPTION_KEY,
+			[
+				'code'     => 0,
+				'message'  => 'cURL error 7: Failed to connect to 10.0.0.5 port 8089 INTERNAL-MARKER-9931',
+				'date'     => wp_date( 'c' ),
+				'provider' => 'Qdrant',
+			]
+		);
+
+		$this->assertSame( 'Hyve could not connect to Qdrant.', Qdrant_API::migration_status()['error'] ?? '' );
 	}
 
 	/**
