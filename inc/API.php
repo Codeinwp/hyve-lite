@@ -123,6 +123,63 @@ class API extends BaseAPI {
 	const REWRITE_LONG_CHARS = 300;
 
 	/**
+	 * The longest chat message accepted, in characters, unless filtered.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var int
+	 */
+	public const MAX_MESSAGE_LENGTH = 4000;
+
+	/**
+	 * The longest conversation id accepted from a chat request. Ids are
+	 * minted by OpenAI or the platform, which accepts at most 64.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var int
+	 */
+	public const MAX_ID_LENGTH = 128;
+
+	/**
+	 * The longest page URL kept from a chat request; a longer one is dropped.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var int
+	 */
+	public const MAX_PAGE_URL_LENGTH = 2048;
+
+	/**
+	 * Transient prefix for a poll run waiting to be delivered.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var string
+	 */
+	private const PENDING_RUN_PREFIX = 'hyve_run_';
+
+	/**
+	 * Transient prefix for the right to record a streamed turn, claimed by
+	 * the stream or by the widget's poll fallback, whichever comes first.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var string
+	 */
+	private const STREAM_TURN_PREFIX = 'hyve_stream_turn_';
+
+	/**
+	 * Transient prefix for a streamed turn's reply, kept for a poll fallback
+	 * that arrives after the stream recorded the turn.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var string
+	 */
+	private const STREAM_REPLY_PREFIX = 'hyve_stream_reply_';
+
+	/**
 	 * Ensures only one instance of the class is loaded.
 	 *
 	 * @return API An instance of the class.
@@ -366,10 +423,12 @@ class API extends BaseAPI {
 						'run_id'    => [
 							'required' => true,
 							'type'     => 'string',
+							'pattern'  => OpenAI::RUN_ID_PATTERN,
 						],
 						'thread_id' => [
-							'required' => true,
-							'type'     => 'string',
+							'required'  => true,
+							'type'      => 'string',
+							'maxLength' => self::MAX_ID_LENGTH,
 						],
 						'record_id' => [
 							'required'          => true,
@@ -397,15 +456,16 @@ class API extends BaseAPI {
 				[
 					'methods'             => \WP_REST_Server::CREATABLE,
 					'args'                => [
-						'message'   => [
+						'message'      => [
 							'required' => false,
 							'type'     => 'string',
 						],
-						'thread_id' => [
-							'required' => false,
-							'type'     => 'string',
+						'thread_id'    => [
+							'required'  => false,
+							'type'      => 'string',
+							'maxLength' => self::MAX_ID_LENGTH,
 						],
-						'record_id' => [
+						'record_id'    => [
 							'required'          => false,
 							'type'              => [
 								'string',
@@ -413,18 +473,24 @@ class API extends BaseAPI {
 							],
 							'sanitize_callback' => [ $this, 'sanitize_chat_record' ],
 						],
-						'is_test'   => [
+						'is_test'      => [
 							'required' => false,
 							'type'     => 'boolean',
 						],
-						'mode'      => [
+						'mode'         => [
 							'required' => false,
 							'type'     => 'string',
 							'enum'     => [ 'stream', 'background' ],
 						],
-						'page_url'  => [
+						'page_url'     => [
+							'required'          => false,
+							'type'              => 'string',
+							'sanitize_callback' => [ $this, 'sanitize_page_url' ],
+						],
+						'stream_token' => [
 							'required' => false,
 							'type'     => 'string',
+							'pattern'  => OpenAI::RUN_ID_PATTERN,
 						],
 					],
 					'callback'            => [ $this, 'send_chat' ],
@@ -469,6 +535,17 @@ class API extends BaseAPI {
 		}
 
 		return Threads::resolve_record( $value, $request->get_param( 'thread_id' ) );
+	}
+
+	/**
+	 * Drop a page URL too long to be a real one, so it is neither stored nor resolved.
+	 *
+	 * @param mixed $value The raw page URL.
+	 *
+	 * @return string
+	 */
+	public function sanitize_page_url( $value ) {
+		return is_string( $value ) && strlen( $value ) <= self::MAX_PAGE_URL_LENGTH ? $value : '';
 	}
 
 	/**
@@ -1811,23 +1888,44 @@ class API extends BaseAPI {
 	 * @return \WP_REST_Response
 	 */
 	public function get_chat( $request ) {
+		$stream = self::stream_reply( (string) $request->get_param( 'run_id' ) );
+
+		if ( null !== $stream ) {
+			return rest_ensure_response( $stream );
+		}
+
 		if ( Hyve_Connect::is_active() ) {
 			return $this->get_chat_connect( $request );
 		}
 
-		$run_id    = $request->get_param( 'run_id' );
-		$thread_id = $request->get_param( 'thread_id' );
-		$query     = $request->get_param( 'message' );
-		$record_id = $request->get_param( 'record_id' );
+		$run_id = (string) $request->get_param( 'run_id' );
+		$run    = $this->pending_run( $run_id, (string) $request->get_param( 'thread_id' ) );
+
+		if ( null === $run ) {
+			return rest_ensure_response( [ 'error' => __( 'No messages found.', 'hyve-lite' ) ] );
+		}
+
+		// The turn as sent, not as the poll describes it.
+		$thread_id = $run['thread_id'];
+		$query     = $run['message'];
+		$record_id = $run['record_id'];
+		$is_test   = $run['is_test'];
 
 		$openai = OpenAI::instance();
 
-		$is_test = (bool) $request->get_param( 'is_test' );
-
 		$response = $openai->get_response( $run_id );
 
+		if ( ! is_wp_error( $response ) && isset( $response->status ) && in_array( $response->status, [ 'queued', 'in_progress' ], true ) ) {
+			return rest_ensure_response( [ 'status' => $response->status ] );
+		}
+
+		// The run is final: claim it, so only one poll records it, fires its hooks or runs its tools.
+		if ( ! delete_transient( self::PENDING_RUN_PREFIX . $run_id ) ) {
+			return rest_ensure_response( [ 'error' => __( 'No messages found.', 'hyve-lite' ) ] );
+		}
+
 		if ( is_wp_error( $response ) ) {
-			$this->record_error_event( (string) $thread_id, $record_id, (string) $response->get_error_code(), $this->get_error_message( $response ), $is_test );
+			$this->record_error_event( $thread_id, $record_id, (string) $response->get_error_code(), $this->get_error_message( $response ), $is_test );
 			return rest_ensure_response( [ 'error' => $this->get_error_message( $response ) ] );
 		}
 
@@ -1878,8 +1976,13 @@ class API extends BaseAPI {
 		// Kept before $response is reused for the reply text below.
 		$run_usage = isset( $response->usage ) ? $response->usage : null;
 
+		/**
+		 * Provider items, read loosely below.
+		 *
+		 * @var array<int, mixed> $message
+		 */
 		$message = array_filter(
-			$response->output,
+			isset( $response->output ) && is_array( $response->output ) ? $response->output : [],
 			function ( $message ) {
 				return (
 					isset( $message->type, $message->status, $message->role ) &&
@@ -1975,7 +2078,7 @@ class API extends BaseAPI {
 		);
 
 		// Skip recording for admin live-preview test chats (see send_chat).
-		if ( ! $request->get_param( 'is_test' ) ) {
+		if ( ! $is_test ) {
 			do_action( 'hyve_chat_response', $run_id, $thread_id, $query, $record_id, $payload, $response );
 		}
 
@@ -3171,13 +3274,16 @@ class API extends BaseAPI {
 	 * @return \WP_REST_Response
 	 */
 	public function send_chat( $request ) {
+		$is_admin = current_user_can( 'manage_options' );
+
+		// Only the admin live preview may keep its turns out of Messages.
+		$is_test = $is_admin && (bool) $request->get_param( 'is_test' );
+
 		// Public chat is metered (platform allowance in Connect mode, the site's
 		// OpenAI key otherwise). Throttle logged-out visitors per IP so a loop
 		// cannot drain the allowance; admins (the preview) are exempt.
-		if ( ! current_user_can( 'manage_options' ) && $this->chat_rate_limited() ) {
-			if ( ! $request->get_param( 'is_test' ) ) {
-				$this->record_rate_limited_event( $request->get_param( 'record_id' ) );
-			}
+		if ( ! $is_admin && $this->chat_rate_limited() ) {
+			$this->record_rate_limited_event( $request->get_param( 'record_id' ) );
 
 			return rest_ensure_response(
 				[
@@ -3185,6 +3291,38 @@ class API extends BaseAPI {
 					'code'  => 'rate_limited',
 				]
 			);
+		}
+
+		$max_length = self::max_message_length();
+		$message    = (string) $request->get_param( 'message' );
+
+		// Refused before anything is sent or stored. The platform measures the message as sent.
+		if (
+			self::typed_length( $message ) > $max_length ||
+			( Hyve_Connect::is_active() && mb_strlen( $message ) > Hyve_Connect::MAX_MESSAGE_LENGTH )
+		) {
+			return rest_ensure_response(
+				[
+					'error' => esc_html(
+						sprintf(
+							// translators: %s: the maximum number of characters.
+							__( 'Your message is too long. Please keep it under %s characters.', 'hyve-lite' ),
+							number_format_i18n( $max_length )
+						)
+					),
+					'code'  => 'message_too_long',
+				]
+			);
+		}
+
+		$stream_token = (string) $request->get_param( 'stream_token' );
+
+		if ( '' !== $stream_token && 'stream' !== $request->get_param( 'mode' ) ) {
+			$fallback = $this->stream_fallback( $stream_token, $request );
+
+			if ( null !== $fallback ) {
+				return rest_ensure_response( $fallback );
+			}
 		}
 
 		$prepared = $this->prepare_chat( $request );
@@ -3196,7 +3334,7 @@ class API extends BaseAPI {
 				(string) $request->get_param( 'thread_id' ),
 				$request->get_param( 'record_id' ),
 				(string) $request->get_param( 'message' ),
-				(bool) $request->get_param( 'is_test' ),
+				$is_test,
 				(string) $prepared->get_error_code(),
 				$this->get_error_message( $prepared ),
 				is_array( $error_data ) && ! empty( $error_data['categories'] ) && is_array( $error_data['categories'] ) ? $error_data['categories'] : []
@@ -3210,7 +3348,6 @@ class API extends BaseAPI {
 			);
 		}
 
-		$is_test        = (bool) $request->get_param( 'is_test' );
 		$request_record = $request->get_param( 'record_id' );
 		$request_record = $request_record ? $request_record : null;
 
@@ -3231,9 +3368,12 @@ class API extends BaseAPI {
 					'source_post_ids' => $this->source_post_ids,
 					'page'            => isset( $prepared['page'] ) ? $prepared['page'] : null,
 					'debug'           => $this->chat_debug,
+					'turn'            => true,
 				],
 				5 * MINUTE_IN_SECONDS
 			);
+
+			set_transient( self::STREAM_TURN_PREFIX . $token, 1, HOUR_IN_SECONDS );
 
 			return rest_ensure_response(
 				[
@@ -3271,12 +3411,25 @@ class API extends BaseAPI {
 		// Test chats from the admin live preview are not recorded as threads, so
 		// they never pollute the conversation history or the analytics charts.
 		$record_id = $is_test ? null : apply_filters( 'hyve_chat_request', $thread_id, $request_record, $prepared['message'] );
+		$record_id = $record_id ? $record_id : null;
+
+		// The poll delivers only runs this site created, to the thread that sent them.
+		set_transient(
+			self::PENDING_RUN_PREFIX . $query_run,
+			[
+				'thread_id' => (string) $thread_id,
+				'record_id' => $record_id,
+				'message'   => $prepared['message'],
+				'is_test'   => $is_test,
+			],
+			HOUR_IN_SECONDS
+		);
 
 		return rest_ensure_response(
 			[
 				'thread_id' => $thread_id,
 				'query_run' => $query_run,
-				'record_id' => $record_id ? $record_id : null,
+				'record_id' => $record_id,
 				'content'   => $prepared['context'],
 			]
 		);
@@ -3401,14 +3554,12 @@ class API extends BaseAPI {
 	 * @return \WP_REST_Response
 	 */
 	private function get_chat_connect( $request ) {
-		$run_id = $request->get_param( 'run_id' );
-		$job    = $run_id ? get_transient( 'hyve_connect_run_' . $run_id ) : false;
+		$run_id = (string) $request->get_param( 'run_id' );
+		$job    = '' !== $run_id ? self::claim_transient( 'hyve_connect_run_' . $run_id ) : null;
 
 		if ( ! is_array( $job ) ) {
 			return rest_ensure_response( [ 'error' => __( 'No messages found.', 'hyve-lite' ) ] );
 		}
-
-		delete_transient( 'hyve_connect_run_' . $run_id );
 
 		/**
 		 * Restores the extension state stashed by `hyve_connect_run_extras` when
@@ -3752,6 +3903,225 @@ class API extends BaseAPI {
 		}
 
 		return $query_run;
+	}
+
+	/**
+	 * The poll run this site created for a thread and has not yet delivered.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string $run_id    The run ID.
+	 * @param string $thread_id The thread the poll names.
+	 *
+	 * @return array{thread_id: string, record_id: int|null, message: string, is_test: bool}|null
+	 */
+	private function pending_run( $run_id, $thread_id ) {
+		$run = '' !== $run_id ? get_transient( self::PENDING_RUN_PREFIX . $run_id ) : false;
+
+		if ( ! is_array( $run ) || ! isset( $run['thread_id'] ) || ! hash_equals( (string) $run['thread_id'], $thread_id ) ) {
+			return null;
+		}
+
+		return [
+			'thread_id' => (string) $run['thread_id'],
+			'record_id' => ! empty( $run['record_id'] ) ? (int) $run['record_id'] : null,
+			'message'   => isset( $run['message'] ) ? (string) $run['message'] : '',
+			'is_test'   => ! empty( $run['is_test'] ),
+		];
+	}
+
+	/**
+	 * Read a single-use transient and delete it. Null when it is missing or a
+	 * parallel request claimed it first.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string $key The transient name.
+	 *
+	 * @return mixed
+	 */
+	public static function claim_transient( $key ) {
+		$value = get_transient( $key );
+
+		if ( false === $value || ! delete_transient( $key ) ) {
+			return null;
+		}
+
+		return $value;
+	}
+
+	/**
+	 * Claim the right to record a streamed turn. False when the widget's poll
+	 * fallback claimed it first and records the turn itself.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string $token     The stream token, or '' for a job created before
+	 *                          turns were claimed, which records as before.
+	 * @param string $thread_id The turn's conversation id.
+	 *
+	 * @return bool
+	 */
+	public static function claim_stream_turn( $token, $thread_id ) {
+		if ( '' === $token ) {
+			return true;
+		}
+
+		// Kept before the claim, so a fallback that loses it waits for this reply.
+		set_transient(
+			self::STREAM_REPLY_PREFIX . $token,
+			[
+				'thread_id' => (string) $thread_id,
+				'data'      => null,
+			],
+			10 * MINUTE_IN_SECONDS
+		);
+
+		if ( null !== self::claim_transient( self::STREAM_TURN_PREFIX . $token ) ) {
+			return true;
+		}
+
+		delete_transient( self::STREAM_REPLY_PREFIX . $token );
+
+		return false;
+	}
+
+	/**
+	 * Keep the reply of a streamed turn this request recorded, for a poll
+	 * fallback from a widget that stopped waiting for the stream.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string               $token The stream token.
+	 * @param array<string, mixed> $data  The reply as sent to the widget.
+	 *
+	 * @return void
+	 */
+	public static function keep_stream_reply( $token, $data ) {
+		if ( '' === $token ) {
+			return;
+		}
+
+		set_transient(
+			self::STREAM_REPLY_PREFIX . $token,
+			[
+				'thread_id' => isset( $data['thread_id'] ) ? (string) $data['thread_id'] : '',
+				'data'      => $data,
+			],
+			10 * MINUTE_IN_SECONDS
+		);
+	}
+
+	/**
+	 * Answer the widget's poll fallback for a stream it gave up on, when the
+	 * stream recorded the turn: the poll then serves the stream's reply.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string                                 $token   The stream token.
+	 * @param \WP_REST_Request<array<string, mixed>> $request Request object.
+	 *
+	 * @return array<string, mixed>|null Null when the fallback answers the turn itself.
+	 */
+	private function stream_fallback( $token, $request ) {
+		if ( null !== self::claim_transient( self::STREAM_TURN_PREFIX . $token ) ) {
+			return null;
+		}
+
+		$reply = get_transient( self::STREAM_REPLY_PREFIX . $token );
+
+		// No stream holds this turn (an unknown or expired token).
+		if ( ! is_array( $reply ) ) {
+			return null;
+		}
+
+		$record_id = $request->get_param( 'record_id' );
+
+		return [
+			'thread_id' => ! empty( $reply['thread_id'] ) ? (string) $reply['thread_id'] : $request->get_param( 'thread_id' ),
+			'query_run' => $token,
+			'record_id' => $record_id ? $record_id : null,
+			'content'   => '',
+		];
+	}
+
+	/**
+	 * The poll answer for a stream token: in progress while the stream is
+	 * recording, then its reply once. Null when the run is not a stream's.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string $run_id The polled run id.
+	 *
+	 * @return array<string, mixed>|null
+	 */
+	private static function stream_reply( $run_id ) {
+		$reply = '' !== $run_id ? get_transient( self::STREAM_REPLY_PREFIX . $run_id ) : false;
+
+		if ( ! is_array( $reply ) ) {
+			return null;
+		}
+
+		if ( ! isset( $reply['data'] ) || ! is_array( $reply['data'] ) ) {
+			return [ 'status' => 'in_progress' ];
+		}
+
+		$reply = self::claim_transient( self::STREAM_REPLY_PREFIX . $run_id );
+
+		if ( ! is_array( $reply ) || ! isset( $reply['data'] ) || ! is_array( $reply['data'] ) ) {
+			return [ 'error' => __( 'No messages found.', 'hyve-lite' ) ];
+		}
+
+		return array_merge( $reply['data'], [ 'status' => 'completed' ] );
+	}
+
+	/**
+	 * A message's length as the visitor typed it. The widget sends the text
+	 * HTML-escaped, so its four escapes count as one character each.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string $message The message as sent.
+	 *
+	 * @return int
+	 */
+	private static function typed_length( $message ) {
+		return mb_strlen(
+			strtr(
+				$message,
+				[
+					'&amp;'  => '&',
+					'&lt;'   => '<',
+					'&gt;'   => '>',
+					'&nbsp;' => "\u{00A0}",
+				]
+			)
+		);
+	}
+
+	/**
+	 * The longest chat message accepted, in characters.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @return int
+	 */
+	public static function max_message_length() {
+		/**
+		 * Filters the longest chat message accepted, in characters. Connect mode
+		 * never goes above the platform's limit.
+		 *
+		 * @since 2.1.0
+		 *
+		 * @param int $length Default 4000.
+		 */
+		$length = (int) apply_filters( 'hyve_chat_max_message_length', self::MAX_MESSAGE_LENGTH );
+
+		if ( Hyve_Connect::is_active() ) {
+			$length = min( $length, Hyve_Connect::MAX_MESSAGE_LENGTH );
+		}
+
+		return max( 1, $length );
 	}
 
 	/**
