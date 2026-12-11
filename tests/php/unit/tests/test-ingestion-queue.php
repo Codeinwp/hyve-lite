@@ -1781,9 +1781,11 @@ class IngestionQueueTest extends WP_UnitTestCase {
 				}
 			}
 			$matches = function ( $point, $filter ) use ( &$matches ) {
-				$holds = function ( $condition ) use ( $point, &$matches ) {
+				// Fixtures are this site's points, which always carry its URL.
+				$point['payload'] += [ 'website_url' => get_site_url() ];
+				$holds             = function ( $condition ) use ( $point, &$matches ) {
 					return isset( $condition['key'] )
-						? ( $point['payload'][ $condition['key'] ] ?? null ) === $condition['match']['value']
+						? in_array( $point['payload'][ $condition['key'] ] ?? null, $condition['match']['any'] ?? [ $condition['match']['value'] ], true )
 						: $matches( $point, $condition );
 				};
 				foreach ( $filter['must'] ?? [] as $condition ) {
@@ -1837,7 +1839,9 @@ class IngestionQueueTest extends WP_UnitTestCase {
 		update_option( 'hyve_qdrant_status', 'active' );
 		// As on connect and on upgrade: every filtered field gets its index.
 		$this->assertTrue( $qdrant->ensure_payload_index() );
-		$this->assertEqualsCanonicalizing( [ 'post_id', '_hyve_ingestion_generation', '_hyve_ingestion_pending' ], $indexes );
+		$this->assertEqualsCanonicalizing( [ 'post_id', 'website_url', '_hyve_ingestion_generation', '_hyve_ingestion_pending' ], $indexes );
+		update_option( Qdrant_API::SCHEMA, Qdrant_API::SCHEMA_VERSION );
+		update_option( Qdrant_API::SITE, Qdrant_API::site_key() );
 		return $qdrant;
 	}
 
