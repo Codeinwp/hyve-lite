@@ -736,6 +736,64 @@ class DB_Table {
 	}
 
 	/**
+	 * Mark uploaded rows as stored in Qdrant, only while the Qdrant connection
+	 * is still the one they were uploaded on. One statement, so a reconnect
+	 * that resets storage cannot land between the check and the write.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param array<int> $ids        Row IDs.
+	 * @param string     $connection Connection ID the upload ran on.
+	 *
+	 * @return int Rows marked.
+	 */
+	public function mark_uploaded( array $ids, string $connection ): int {
+		global $wpdb;
+
+		$ids = array_values( array_unique( array_filter( array_map( 'intval', $ids ) ) ) );
+
+		if ( empty( $ids ) || '' === $connection ) {
+			return 0;
+		}
+
+		$list   = implode( ',', $ids );
+		$marked = (int) $wpdb->query( $wpdb->prepare( "UPDATE %i SET storage = %s WHERE storage = %s AND id IN ($list) AND EXISTS ( SELECT 1 FROM %i WHERE option_name = %s AND option_value = %s )", $this->table_name, 'Qdrant', 'WordPress', $wpdb->options, Qdrant_API::CONNECTION, $connection ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Integer IDs.
+
+		foreach ( $ids as $id ) {
+			$this->delete_cache( 'entry_' . $id );
+		}
+		$this->delete_cache( 'entries' );
+		$this->delete_cache( 'entries_processed' );
+		$this->delete_cache( 'total_tokens' );
+		$this->delete_cache( 'cached_embeddings' );
+
+		return $marked;
+	}
+
+	/**
+	 * Text of the processed chunks of some sources.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param array<mixed> $post_ids Source IDs as stored in Qdrant payloads.
+	 *
+	 * @return array<object{post_id: string, post_content: string}>
+	 */
+	public function get_processed_contents( array $post_ids ) {
+		global $wpdb;
+
+		$ids = array_values( array_unique( array_filter( array_map( 'intval', $post_ids ) ) ) );
+
+		if ( empty( $ids ) ) {
+			return [];
+		}
+
+		$list = implode( ',', $ids );
+
+		return $wpdb->get_results( $wpdb->prepare( "SELECT post_id, post_content FROM %i WHERE post_status = %s AND post_id IN ($list)", $this->table_name, 'processed' ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Integer IDs.
+	}
+
+	/**
 	 * Get the processed chunks of a source post.
 	 *
 	 * Used to pin the visitor's current page into the chat context. Rows stay

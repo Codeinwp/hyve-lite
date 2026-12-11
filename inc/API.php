@@ -721,6 +721,21 @@ class API extends BaseAPI {
 				return $this->settings_response( [ 'error' => __( 'Both the Qdrant API key and the endpoint are required to connect.', 'hyve-lite' ) ] );
 			}
 
+			// Scheme, host and port only, checked before any request (Codeinwp/hyve#413).
+			$endpoint = Qdrant_Endpoint::normalize( $settings['qdrant_endpoint'] );
+
+			$allowed = is_wp_error( $endpoint ) ? true : Qdrant_Endpoint::check_address( $endpoint );
+
+			if ( is_wp_error( $allowed ) ) {
+				$endpoint = $allowed;
+			}
+
+			if ( is_wp_error( $endpoint ) ) {
+				return $this->settings_response( [ 'error' => $endpoint->get_error_message() ] );
+			}
+
+			$settings['qdrant_endpoint'] = $endpoint;
+
 			$qdrant = new Qdrant_API( $settings['qdrant_api_key'], $settings['qdrant_endpoint'] );
 			$init   = $qdrant->init();
 
@@ -1999,6 +2014,14 @@ class API extends BaseAPI {
 			return null;
 		}
 
+		// Only text still in the local table, which holds every chunk in both
+		// storage modes: a point left by a delete Qdrant missed is never used.
+		$local = [];
+
+		foreach ( $this->table->get_processed_contents( array_column( $points, 'post_id' ) ) as $row ) {
+			$local[ self::candidate_key( (int) $row->post_id, (string) $row->post_content ) ] = true;
+		}
+
 		$candidates = [];
 
 		foreach ( $points as $point ) {
@@ -2007,6 +2030,10 @@ class API extends BaseAPI {
 			}
 
 			$post_id = (int) ( $point['post_id'] ?? 0 );
+
+			if ( ! isset( $local[ self::candidate_key( $post_id, (string) $point['post_content'] ) ] ) ) {
+				continue;
+			}
 
 			$candidates[] = [
 				'key'     => self::candidate_key( $post_id, (string) $point['post_content'] ),

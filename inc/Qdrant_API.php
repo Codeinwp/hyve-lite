@@ -14,6 +14,7 @@ use Qdrant\Models\PointsStruct;
 use Qdrant\Models\PointStruct;
 use Qdrant\Models\VectorStruct;
 use Qdrant\Models\Filter\Filter;
+use Qdrant\Models\Filter\Condition\MatchAny;
 use Qdrant\Models\Filter\Condition\MatchString;
 use Qdrant\Models\Request\CreateCollection;
 use Qdrant\Models\Request\CreateIndex;
@@ -59,6 +60,37 @@ class Qdrant_API {
 	 * hides or prunes what the new connection's migration uploads.
 	 */
 	public const CONNECTION = 'hyve_qdrant_connection';
+
+	/**
+	 * Option holding the site key (see site_key()) this site's points were
+	 * uploaded under. A different current key means the site moved.
+	 */
+	public const SITE = 'hyve_qdrant_site';
+
+	/**
+	 * Option holding the payload index version this connection has.
+	 */
+	public const SCHEMA = 'hyve_qdrant_schema';
+
+	/**
+	 * Option naming the host and port the current connection uploads to, so
+	 * a client built for another one stays out of the migration.
+	 */
+	public const TARGET = 'hyve_qdrant_target';
+
+	/**
+	 * Current payload index version: 2 adds the website_url index.
+	 *
+	 * @var int
+	 */
+	public const SCHEMA_VERSION = 2;
+
+	/**
+	 * Option holding when a failed index or site check may run again.
+	 *
+	 * @var string
+	 */
+	public const UPGRADE_RETRY_AT = 'hyve_qdrant_upgrade_retry_at';
 
 	/**
 	 * Cron hook that moves local vectors to Qdrant.
@@ -108,6 +140,21 @@ class Qdrant_API {
 	public $client;
 
 	/**
+	 * Endpoint the client was built for.
+	 *
+	 * @var string
+	 */
+	private $endpoint = '';
+
+	/**
+	 * Whether init() is trying another cluster while one is connected: its
+	 * errors must not deactivate the working connection.
+	 *
+	 * @var bool
+	 */
+	private $switching = false;
+
+	/**
 	 * The single instance of the class.
 	 *
 	 * @var Qdrant_API
@@ -142,7 +189,10 @@ class Qdrant_API {
 			return;
 		}
 
-		$config = new \Qdrant\Config( $endpoint );
+		$this->endpoint      = $endpoint;
+		list( $host, $port ) = Qdrant_Endpoint::config_parts( $endpoint );
+
+		$config = new \Qdrant\Config( $host, $port );
 		$config->setApiKey( $api_key );
 
 		$transport    = new Qdrant_HTTP_Client( $config );
@@ -157,6 +207,26 @@ class Qdrant_API {
 	 * @return bool|\WP_Error
 	 */
 	public function init() {
+		$saved = (string) Main::get_settings()['qdrant_endpoint'];
+		$moved = '' !== $saved && Qdrant_Endpoint::config_parts( $saved ) !== Qdrant_Endpoint::config_parts( $this->endpoint );
+
+		$this->switching = $moved && 'active' === self::fresh_option( 'hyve_qdrant_status' );
+
+		try {
+			return $this->connect( $moved );
+		} finally {
+			$this->switching = false;
+		}
+	}
+
+	/**
+	 * Connect to this client's cluster.
+	 *
+	 * @param bool $moved Whether it differs from the saved endpoint.
+	 *
+	 * @return bool|\WP_Error
+	 */
+	private function connect( $moved ) {
 		$collection_exists = $this->collection_exists();
 
 		if ( is_wp_error( $collection_exists ) ) {
@@ -181,12 +251,26 @@ class Qdrant_API {
 
 		// A fresh connection starts without markers, under a new identity, so
 		// an import still finishing for the old one cannot write one later.
-		// Re-saving settings on a live connection keeps both.
-		if ( 'active' !== self::fresh_option( 'hyve_qdrant_status' ) ) {
+		// Its points are replaced from the local table: sources deleted while
+		// Qdrant was inactive must not come back, and a new cluster lacks the
+		// old one's, also when the endpoint changes while connected. Re-saving
+		// settings on a live connection to the same cluster keeps all of it.
+		if ( $moved || 'active' !== self::fresh_option( 'hyve_qdrant_status' ) ) {
+			$cleared = $this->delete_site_points();
+
+			if ( true !== $cleared ) {
+				return is_wp_error( $cleared ) ? $cleared : new \WP_Error( 'collection_error', __( 'Qdrant did not confirm the clean-up.', 'hyve-lite' ) );
+			}
+
 			delete_post_meta_by_key( self::CURRENT_GENERATION );
 			update_option( self::CONNECTION, wp_generate_uuid4(), false );
+			DB_Table::instance()->update_storage( 'WordPress', 'Qdrant' );
+			update_option( self::SITE, self::site_key() );
 		}
 
+		// Recorded only now: a failed switch keeps the old cluster and its state.
+		update_option( self::SCHEMA, self::SCHEMA_VERSION );
+		update_option( self::TARGET, $this->target(), false );
 		update_option( 'hyve_qdrant_status', 'active' );
 		delete_option( self::MIGRATE_RETRY_AT );
 
@@ -382,7 +466,13 @@ class Qdrant_API {
 	 * @return bool
 	 */
 	public static function has_pending_migration() {
-		if ( ! self::is_active() || DB_Table::instance()->get_unmigrated_count() < 1 ) {
+		if ( ! self::is_active() ) {
+			return false;
+		}
+
+		self::check_site();
+
+		if ( DB_Table::instance()->get_unmigrated_count() < 1 ) {
 			return false;
 		}
 
@@ -486,7 +576,7 @@ class Qdrant_API {
 
 		try {
 			// Every field a filter names: hosted clusters refuse unindexed filters.
-			foreach ( [ 'post_id', '_hyve_ingestion_generation', '_hyve_ingestion_pending' ] as $field ) {
+			foreach ( [ 'post_id', 'website_url', '_hyve_ingestion_generation', '_hyve_ingestion_pending' ] as $field ) {
 				$client->collections( self::COLLECTION_NAME )->index()->create(
 					new CreateIndex( $field, 'keyword' )
 				);
@@ -587,11 +677,17 @@ class Qdrant_API {
 			return $client;
 		}
 
+		$schema = $this->ensure_schema();
+
+		if ( is_wp_error( $schema ) ) {
+			return $schema;
+		}
+
 		try {
 			$response = $client->collections( self::COLLECTION_NAME )->points()->deleteByFilter(
-				( new Filter() )->addMust(
-					new MatchString( 'post_id', (string) $id )
-				)
+				( new Filter() )
+					->addMust( self::site_condition() )
+					->addMust( new MatchString( 'post_id', (string) $id ) )
 			);
 
 			delete_option( self::ERROR_OPTION_KEY );
@@ -618,8 +714,12 @@ class Qdrant_API {
 		if ( is_wp_error( $client ) ) {
 			return $client;
 		}
+		$schema = $this->ensure_schema();
+		if ( is_wp_error( $schema ) ) {
+			return $schema;
+		}
 		try {
-			$filter = ( new Filter() )->addMust( new MatchString( 'post_id', (string) $post_id ) );
+			$filter = ( new Filter() )->addMust( self::site_condition() )->addMust( new MatchString( 'post_id', (string) $post_id ) );
 			$match  = new MatchString( '_hyve_ingestion_generation', $generation );
 			if ( $keep ) {
 				$filter->addMustNot( $match );
@@ -655,14 +755,16 @@ class Qdrant_API {
 	}
 
 	/**
-	 * Exclude staged points, and the older generations of any source whose
-	 * prune is still pending. Filtering in the query keeps the result limit
-	 * applied to visible points only.
+	 * This site's points, without staged ones or the older generations of any
+	 * source whose prune is still pending. Filtering in the query keeps the
+	 * result limit applied to visible points only.
 	 *
 	 * @return Filter
 	 */
 	private function visible_points_filter() {
-		$filter = ( new Filter() )->addMustNot( new MatchString( '_hyve_ingestion_pending', 'yes' ) );
+		$filter = ( new Filter() )
+			->addMust( self::site_condition() )
+			->addMustNot( new MatchString( '_hyve_ingestion_pending', 'yes' ) );
 
 		foreach ( self::pending_prunes() as $post_id => $generation ) {
 			$filter->addMustNot(
@@ -810,6 +912,12 @@ class Qdrant_API {
 			return $client;
 		}
 
+		$schema = $this->ensure_schema();
+
+		if ( is_wp_error( $schema ) ) {
+			return $schema;
+		}
+
 		try {
 			$search   = (
 				new SearchRequest(
@@ -860,16 +968,192 @@ class Qdrant_API {
 			return $client;
 		}
 
+		$schema = $this->ensure_schema();
+
+		if ( is_wp_error( $schema ) ) {
+			return $schema;
+		}
+
 		try {
 			$response = $client->collections( self::COLLECTION_NAME )->points()->deleteByFilter(
-				( new Filter() )->addMust(
-					new MatchString( 'website_url', get_site_url() )
-				)
+				( new Filter() )->addMust( self::site_condition() )
 			);
 
 			return 'acknowledged' === $response['result']['status'];
 		} catch ( \Throwable $e ) {
 			return new \WP_Error( 'collection_error', self::throwable_message( $e ) );
+		}
+	}
+
+	/**
+	 * Delete every point of this site, recording a failure like other calls.
+	 *
+	 * @return bool|\WP_Error
+	 */
+	private function delete_site_points() {
+		$client = $this->ensure_client();
+
+		if ( is_wp_error( $client ) ) {
+			return $client;
+		}
+
+		try {
+			$response = $client->collections( self::COLLECTION_NAME )->points()->deleteByFilter(
+				( new Filter() )->addMust( self::site_condition() )
+			);
+			delete_option( self::ERROR_OPTION_KEY );
+
+			return 'acknowledged' === $response['result']['status'];
+		} catch ( \Throwable $e ) {
+			return $this->handle_exception( $e );
+		}
+	}
+
+	/**
+	 * Count this site's points.
+	 *
+	 * @return int|\WP_Error
+	 */
+	private function count_site_points() {
+		$client = $this->ensure_client();
+
+		if ( is_wp_error( $client ) ) {
+			return $client;
+		}
+
+		$schema = $this->ensure_schema();
+
+		if ( is_wp_error( $schema ) ) {
+			return $schema;
+		}
+
+		try {
+			$response = $client->collections( self::COLLECTION_NAME )->points()->count(
+				( new Filter() )->addMust( self::site_condition() ),
+				true
+			);
+
+			return (int) $response['result']['count'];
+		} catch ( \Throwable $e ) {
+			return $this->handle_exception( $e );
+		}
+	}
+
+	/**
+	 * Host and port this client talks to.
+	 *
+	 * @return string
+	 */
+	private function target() {
+		return implode( ':', Qdrant_Endpoint::config_parts( $this->endpoint ) );
+	}
+
+	/**
+	 * Matches this site's points. Points carry get_site_url() as it was when
+	 * written, whose scheme follows the request (WP-CLI and some crons write
+	 * http on an https site), so every scheme and slash variant counts.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @return MatchAny
+	 */
+	private static function site_condition() {
+		$urls = [];
+
+		foreach ( array_unique( [ self::site_key(), (string) preg_replace( '#^https?://#i', '', untrailingslashit( (string) get_site_url() ) ) ] ) as $site ) {
+			foreach ( [ 'http://', 'https://' ] as $scheme ) {
+				$urls[] = $scheme . $site;
+				$urls[] = $scheme . $site . '/';
+			}
+		}
+
+		return new MatchAny( 'website_url', $urls );
+	}
+
+	/**
+	 * Create the website_url index on a connection made before it existed,
+	 * before the first filter that names it: hosted clusters refuse filters
+	 * on unindexed fields. A failure is retried after a delay.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @return true|\WP_Error
+	 */
+	private function ensure_schema() {
+		if ( self::SCHEMA_VERSION <= (int) get_option( self::SCHEMA, 0 ) ) {
+			return true;
+		}
+
+		if ( (int) get_option( self::UPGRADE_RETRY_AT, 0 ) > time() ) {
+			return new \WP_Error( 'collection_error', self::safe_message( 0 ) );
+		}
+
+		$index = $this->ensure_payload_index();
+
+		if ( is_wp_error( $index ) ) {
+			update_option( self::UPGRADE_RETRY_AT, time() + self::MIGRATE_RETRY_DELAY, false );
+			return $index;
+		}
+
+		update_option( self::SCHEMA, self::SCHEMA_VERSION );
+
+		return true;
+	}
+
+	/**
+	 * Upload this site's chunks again when its points are not under its
+	 * current URL: the site moved since they were uploaded, or, for a
+	 * connection made before this check existed, none carry its URL.
+	 * Points under an old URL are left alone: on a staging copy they are
+	 * the production site's, and search no longer matches them.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @return void
+	 */
+	private static function check_site() {
+		$stored  = (string) get_option( self::SITE, '' );
+		$current = self::site_key();
+
+		if ( $stored === $current ) {
+			return;
+		}
+
+		if ( '' === $stored ) {
+			if ( (int) get_option( self::UPGRADE_RETRY_AT, 0 ) > time() ) {
+				return;
+			}
+
+			$count = self::instance()->count_site_points();
+
+			if ( is_wp_error( $count ) ) {
+				update_option( self::UPGRADE_RETRY_AT, time() + self::MIGRATE_RETRY_DELAY, false );
+				return;
+			}
+
+			if ( 0 < $count || DB_Table::instance()->get_count_by_storage( 'Qdrant' ) < 1 ) {
+				update_option( self::SITE, $current );
+				return;
+			}
+		}
+
+		update_option( self::SITE, $current );
+		// A new identity, so a batch still uploading under the old URL does not mark its rows.
+		update_option( self::CONNECTION, wp_generate_uuid4(), false );
+		DB_Table::instance()->update_storage( 'WordPress', 'Qdrant' );
+
+		$total = DB_Table::instance()->get_unmigrated_count();
+
+		if ( $total > 0 ) {
+			update_option(
+				'hyve_qdrant_migration',
+				[
+					'total'       => $total,
+					'current'     => 0,
+					'in_progress' => true,
+				]
+			);
+			self::schedule_migration();
 		}
 	}
 
@@ -887,7 +1171,33 @@ class Qdrant_API {
 	 * @return string
 	 */
 	private static function throwable_message( $e ) {
-		return $e instanceof \Exception ? $e->getMessage() : __( 'Hyve could not connect to Qdrant.', 'hyve-lite' );
+		return self::safe_message( $e instanceof \Exception ? (int) $e->getCode() : 0 );
+	}
+
+	/**
+	 * Message for a failed call that names no URL and repeats nothing the
+	 * endpoint sent: the endpoint is admin-chosen and may be an internal
+	 * service (Codeinwp/hyve#413).
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param int $code HTTP status, or 0 when there was no response.
+	 *
+	 * @return string
+	 */
+	private static function safe_message( $code ) {
+		$message = self::get_error_message_for_code( $code );
+
+		if ( null !== $message ) {
+			return $message;
+		}
+
+		if ( $code >= 400 && $code < 600 ) {
+			// translators: %d: HTTP status code.
+			return sprintf( __( 'Qdrant returned an error (HTTP %d).', 'hyve-lite' ), $code );
+		}
+
+		return __( 'Hyve could not connect to Qdrant.', 'hyve-lite' );
 	}
 
 	/**
@@ -949,8 +1259,11 @@ class Qdrant_API {
 			return;
 		}
 
-		$db_table = DB_Table::instance();
-		$posts    = $db_table->get_unmigrated();
+		// Read first: a reconnect or move after this, while the points take the
+		// site URL, invalidates the batch rather than marking stale points.
+		$connection = self::connection_id();
+		$db_table   = DB_Table::instance();
+		$posts      = $db_table->get_unmigrated();
 
 		if ( empty( $posts ) ) {
 			$this->finish_migration();
@@ -987,6 +1300,14 @@ class Qdrant_API {
 			];
 		}
 
+		$target = self::fresh_option( self::TARGET );
+
+		// Built before a switch to another cluster; a worker built after it uploads.
+		if ( '' !== $target && $target !== $this->target() ) {
+			self::schedule_migration();
+			return;
+		}
+
 		$success = empty( $points ) ? true : $this->add_points( $points );
 
 		if ( is_wp_error( $success ) || true !== $success ) {
@@ -1015,9 +1336,8 @@ class Qdrant_API {
 			return;
 		}
 
-		foreach ( $uploaded as $id ) {
-			$db_table->update( $id, [ 'storage' => 'Qdrant' ] );
-		}
+		// Rows stay unmigrated if a reconnect or move reset the connection meanwhile.
+		$db_table->mark_uploaded( $uploaded, $connection );
 
 		if ( $db_table->get_unmigrated_count() > 0 ) {
 			self::schedule_migration( 10 );
@@ -1074,7 +1394,7 @@ class Qdrant_API {
 			]
 		);
 
-		if ( in_array( $code, [ 401, 403, 404 ], true ) ) {
+		if ( in_array( $code, [ 401, 403, 404 ], true ) && ! $this->switching ) {
 			update_option( 'hyve_qdrant_status', 'inactive' );
 		}
 
@@ -1129,6 +1449,9 @@ class Qdrant_API {
 			return is_array( $status ) ? $status : [];
 		}
 
+		self::check_site();
+		$status = get_option( 'hyve_qdrant_migration', [] );
+
 		// Report what is actually left in the table rather than a counter the
 		// cron may never have advanced.
 		$remaining = DB_Table::instance()->get_unmigrated_count();
@@ -1175,6 +1498,18 @@ class Qdrant_API {
 	 */
 	public static function point_id( $key ) {
 		return self::format_uuid( md5( get_site_url() . '|' . $key, true ) );
+	}
+
+	/**
+	 * The site's address without scheme or trailing slash. Read from the
+	 * option, not get_site_url(), so per-request filters cannot flip it.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @return string
+	 */
+	public static function site_key() {
+		return (string) preg_replace( '#^https?://#i', '', untrailingslashit( trim( (string) get_option( 'siteurl' ) ) ) );
 	}
 
 	/**

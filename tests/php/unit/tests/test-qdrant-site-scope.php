@@ -1,0 +1,769 @@
+<?php
+/**
+ * Qdrant points are scoped to the site, and a reconnect reconciles them.
+ *
+ * @package Codeinwp\HyveLite
+ */
+
+use ThemeIsle\HyveLite\API;
+use ThemeIsle\HyveLite\DB_Table;
+use ThemeIsle\HyveLite\Main;
+use ThemeIsle\HyveLite\Qdrant_API;
+
+require_once dirname( __DIR__ ) . '/fixtures/class-fake-qdrant.php';
+
+/**
+ * Class QdrantSiteScopeTest
+ */
+class QdrantSiteScopeTest extends WP_UnitTestCase {
+
+	/**
+	 * Another site sharing the cluster.
+	 */
+	const OTHER_SITE = 'https://other-site.test';
+
+	/**
+	 * Chunk table.
+	 *
+	 * @var DB_Table
+	 */
+	private $table;
+
+	/**
+	 * Fake Qdrant server.
+	 *
+	 * @var Hyve_Fake_Qdrant
+	 */
+	private $server;
+
+	/**
+	 * Client wired to the fake server.
+	 *
+	 * @var Qdrant_API
+	 */
+	private $qdrant;
+
+	/**
+	 * Set up.
+	 */
+	protected function setUp(): void {
+		parent::setUp();
+
+		global $wpdb;
+
+		$this->table = new DB_Table();
+		$wpdb->query( "DELETE FROM {$wpdb->prefix}hyve" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
+		$this->table->delete_by_post_id( 0 );
+
+		$this->server = new Hyve_Fake_Qdrant();
+		$this->qdrant = $this->client();
+		$this->set_singleton( $this->qdrant );
+
+		update_option( 'hyve_qdrant_status', 'active' );
+		update_option( Qdrant_API::SCHEMA, PHP_INT_MAX );
+		update_option( Qdrant_API::SITE, Qdrant_API::site_key() );
+		foreach ( [ 'hyve_qdrant_migration', Qdrant_API::ERROR_OPTION_KEY, Qdrant_API::MIGRATE_RETRY_AT, Qdrant_API::MIGRATE_LOCK, Qdrant_API::CONNECTION ] as $option ) {
+			delete_option( $option );
+		}
+		wp_clear_scheduled_hook( Qdrant_API::MIGRATE_HOOK );
+	}
+
+	/**
+	 * Tear down.
+	 */
+	protected function tearDown(): void {
+		remove_action( Qdrant_API::MIGRATE_HOOK, [ $this->qdrant, 'migrate_data' ] );
+		$this->set_singleton( null );
+		foreach ( [ 'hyve_qdrant_status', 'hyve_qdrant_migration', Qdrant_API::ERROR_OPTION_KEY, Qdrant_API::MIGRATE_RETRY_AT, Qdrant_API::MIGRATE_LOCK, Qdrant_API::CONNECTION, Qdrant_API::SCHEMA, Qdrant_API::SITE, Qdrant_API::UPGRADE_RETRY_AT, 'hyve_settings' ] as $option ) {
+			delete_option( $option );
+		}
+		wp_clear_scheduled_hook( Qdrant_API::MIGRATE_HOOK );
+		parent::tearDown();
+	}
+
+	/**
+	 * A client wired to the fake server.
+	 *
+	 * @return Qdrant_API
+	 */
+	private function client() {
+		$qdrant = new Qdrant_API( 'test-key', 'https://qdrant.test' );
+		$this->server->attach( $qdrant );
+
+		return $qdrant;
+	}
+
+	/**
+	 * Replace the Qdrant_API singleton.
+	 *
+	 * @param Qdrant_API|null $instance The instance.
+	 */
+	private function set_singleton( $instance ) {
+		$property = new ReflectionProperty( Qdrant_API::class, 'instance' );
+		$property->setAccessible( true );
+		$property->setValue( null, $instance );
+	}
+
+	/**
+	 * A point of a site, the way the plugin writes one.
+	 *
+	 * @param int               $post_id Source ID.
+	 * @param string            $content Chunk text.
+	 * @param string            $site    The site's URL.
+	 * @param array<int, float> $vector  Vector.
+	 *
+	 * @return void
+	 */
+	private function point( $post_id, $content, $site, $vector = [ 1.0, 0.0, 0.0 ] ) {
+		$this->server->put(
+			wp_generate_uuid4(),
+			[
+				'post_id'      => (string) $post_id,
+				'post_title'   => 'Title ' . $post_id,
+				'post_content' => $content,
+				'token_count'  => 10,
+				'website_url'  => $site,
+			],
+			$vector
+		);
+	}
+
+	/**
+	 * A local chunk row.
+	 *
+	 * @param int    $post_id Source ID.
+	 * @param string $content Chunk text.
+	 * @param string $storage Storage backend.
+	 *
+	 * @return int Row ID.
+	 */
+	private function seed( $post_id, $content, $storage = 'Qdrant' ) {
+		return $this->table->insert(
+			[
+				'post_id'      => $post_id,
+				'post_title'   => 'Title ' . $post_id,
+				'post_content' => $content,
+				'embeddings'   => wp_json_encode( [ 1.0, 0.0, 0.0 ] ),
+				'token_count'  => 10,
+				'post_status'  => 'processed',
+				'storage'      => $storage,
+			]
+		);
+	}
+
+	/**
+	 * A large unrelated chunk, so the knowledge base outgrows the context
+	 * budget and the scored search builds the context.
+	 *
+	 * @return void
+	 */
+	private function seed_padding() {
+		$this->table->insert(
+			[
+				'post_id'      => 999,
+				'post_title'   => 'Padding',
+				'post_content' => 'Padding content.',
+				'embeddings'   => wp_json_encode( [ 0.0, 0.0, 1.0 ] ),
+				'token_count'  => 3000,
+				'post_status'  => 'processed',
+				'storage'      => 'Qdrant',
+			]
+		);
+		$this->point( 999, 'Padding content.', get_site_url(), [ 0.0, 0.0, 1.0 ] );
+	}
+
+	/**
+	 * Contents of the stored points of one site.
+	 *
+	 * @param string $site Site URL.
+	 *
+	 * @return array<int, string>
+	 */
+	private function contents_of( $site ) {
+		$contents = [];
+
+		foreach ( $this->server->payloads() as $payload ) {
+			if ( $site === $payload['website_url'] ) {
+				$contents[] = $payload['post_content'];
+			}
+		}
+
+		sort( $contents );
+
+		return $contents;
+	}
+
+	/**
+	 * Storage of a row.
+	 *
+	 * @param int $id Row ID.
+	 *
+	 * @return string
+	 */
+	private function storage_of( $id ) {
+		return $this->table->get( $id )->storage;
+	}
+
+	/**
+	 * Search returns this site's points only, even for the same source ID.
+	 */
+	public function test_search_returns_only_this_sites_points() {
+		$this->point( 5, 'Ours.', get_site_url() );
+		$this->point( 5, 'Theirs: the vault code is B-7731.', self::OTHER_SITE );
+
+		$results = $this->qdrant->search( [ 1.0, 0.0, 0.0 ], 0.3 );
+
+		$this->assertSame( [ 'Ours.' ], array_column( $results, 'post_content' ) );
+	}
+
+	/**
+	 * Points written under the other scheme (WP-CLI or cron on an HTTPS
+	 * site) or with a trailing slash are still this site's.
+	 */
+	public function test_search_matches_this_sites_url_variants() {
+		$bare = preg_replace( '#^https?://#', '', untrailingslashit( get_site_url() ) );
+		$this->point( 5, 'Plain.', 'http://' . $bare );
+		$this->point( 6, 'Secure.', 'https://' . $bare );
+		$this->point( 7, 'Slashed.', 'https://' . $bare . '/' );
+		$this->point( 8, 'Theirs.', self::OTHER_SITE );
+
+		$results = $this->qdrant->search( [ 1.0, 0.0, 0.0 ], 0.3 );
+		$found   = array_column( $results, 'post_content' );
+		sort( $found );
+
+		$this->assertSame( [ 'Plain.', 'Secure.', 'Slashed.' ], $found );
+	}
+
+	/**
+	 * Deleting a source leaves another site's points for the same ID.
+	 */
+	public function test_delete_point_keeps_other_sites_points() {
+		$this->point( 5, 'Ours.', get_site_url() );
+		$this->point( 5, 'Theirs.', self::OTHER_SITE );
+
+		$this->assertTrue( $this->qdrant->delete_point( 5 ) );
+
+		$this->assertSame( [], $this->contents_of( get_site_url() ) );
+		$this->assertSame( [ 'Theirs.' ], $this->contents_of( self::OTHER_SITE ) );
+	}
+
+	/**
+	 * Generation deletes, in both modes, leave another site's points.
+	 */
+	public function test_delete_ingestion_points_keep_other_sites_points() {
+		foreach ( [ get_site_url(), self::OTHER_SITE ] as $site ) {
+			foreach ( [ 'old', 'new' ] as $generation ) {
+				$this->server->put(
+					wp_generate_uuid4(),
+					[
+						'post_id'                    => '5',
+						'post_content'               => $generation,
+						'website_url'                => $site,
+						'_hyve_ingestion_generation' => $generation,
+					]
+				);
+			}
+		}
+
+		$this->assertTrue( $this->qdrant->delete_ingestion_points( 5, 'new', true ) );
+		$this->assertSame( [ 'new' ], $this->contents_of( get_site_url() ) );
+
+		$this->assertTrue( $this->qdrant->delete_ingestion_points( 5, 'new' ) );
+		$this->assertSame( [], $this->contents_of( get_site_url() ) );
+		$this->assertSame( [ 'new', 'old' ], $this->contents_of( self::OTHER_SITE ) );
+	}
+
+	/**
+	 * Disconnect removes every URL variant of this site, and nothing else.
+	 */
+	public function test_disconnect_removes_this_sites_variants_only() {
+		$bare = preg_replace( '#^https?://#', '', untrailingslashit( get_site_url() ) );
+		$this->point( 5, 'Plain.', 'http://' . $bare );
+		$this->point( 6, 'Secure.', 'https://' . $bare );
+		$this->point( 5, 'Theirs.', self::OTHER_SITE );
+
+		$this->assertTrue( $this->qdrant->disconnect() );
+
+		$this->assertSame( [ 'Theirs.' ], array_column( $this->server->payloads(), 'post_content' ) );
+	}
+
+	/**
+	 * A hosted cluster refuses filters on unindexed fields, so a site
+	 * connected before the update gets the site index before its first
+	 * scoped query.
+	 */
+	public function test_connected_site_gets_the_site_index_before_scoped_calls() {
+		$this->server->strict = true;
+		delete_option( Qdrant_API::SCHEMA );
+		$this->point( 5, 'Ours.', get_site_url() );
+
+		$results = $this->qdrant->search( [ 1.0, 0.0, 0.0 ], 0.3 );
+
+		$this->assertNotWPError( $results );
+		$this->assertSame( [ 'Ours.' ], array_column( $results, 'post_content' ) );
+		$this->assertContains( 'website_url', $this->server->collections[ Qdrant_API::COLLECTION_NAME ]['indexes'] );
+		$this->assertTrue( $this->qdrant->delete_point( 5 ) );
+
+		// Recorded once done, so later calls skip it.
+		$site_index = array_filter(
+			$this->server->requests_to( 'PUT', '/index' ),
+			function ( $request ) {
+				return 'website_url' === $request['body']['field_name'];
+			}
+		);
+		$this->assertCount( 1, $site_index );
+	}
+
+	/**
+	 * A failed index creation is not retried on every call: until the delay
+	 * passes, scoped calls fail without a request and chat uses local vectors.
+	 */
+	public function test_failed_site_index_is_retried_after_a_delay() {
+		delete_option( Qdrant_API::SCHEMA );
+		$this->point( 5, 'Ours.', get_site_url() );
+		$this->server->fail = [ 'PUT /index' => [ 500, 'boom' ] ];
+
+		$this->assertWPError( $this->qdrant->search( [ 1.0, 0.0, 0.0 ], 0.3 ) );
+		$this->assertWPError( $this->qdrant->search( [ 1.0, 0.0, 0.0 ], 0.3 ) );
+
+		$this->assertCount( 1, $this->server->requests_to( 'PUT', '/index' ) );
+		$this->assertSame( [], $this->server->requests_to( 'POST', '/points/search' ) );
+		$this->assertFalse( get_option( Qdrant_API::SCHEMA ) );
+
+		$this->server->fail = [];
+		update_option( Qdrant_API::UPGRADE_RETRY_AT, time() - 1, false );
+
+		$this->assertSame( [ 'Ours.' ], array_column( $this->qdrant->search( [ 1.0, 0.0, 0.0 ], 0.3 ), 'post_content' ) );
+		$this->assertSame( Qdrant_API::SCHEMA_VERSION, (int) get_option( Qdrant_API::SCHEMA ) );
+	}
+
+	/**
+	 * Connecting creates the site index along with the others.
+	 */
+	public function test_init_creates_the_site_index() {
+		update_option( 'hyve_qdrant_status', 'inactive' );
+		$this->server->strict = true;
+
+		$this->assertTrue( $this->qdrant->init() );
+
+		$this->assertContains( 'website_url', $this->server->collections[ Qdrant_API::COLLECTION_NAME ]['indexes'] );
+	}
+
+	/**
+	 * After the site URL changes its chunks are uploaded again under the new
+	 * one. Points under the old URL are not deleted: on a staging copy they
+	 * belong to the production site.
+	 */
+	public function test_site_url_change_reuploads_without_deleting_old_points() {
+		$old = 'https://old-domain.test';
+		update_option( Qdrant_API::SITE, 'old-domain.test' );
+		$row = $this->seed( 5, 'Ours.' );
+		$this->point( 5, 'Ours.', $old );
+
+		$this->assertTrue( Qdrant_API::has_pending_migration() );
+		$this->assertSame( 'WordPress', $this->storage_of( $row ) );
+		$this->assertSame( [], $this->server->requests_to( 'POST', '/points/delete' ) );
+
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'Ours.' ], $this->contents_of( get_site_url() ) );
+		$this->assertSame( [ 'Ours.' ], $this->contents_of( $old ) );
+		$this->assertSame( Qdrant_API::site_key(), get_option( Qdrant_API::SITE ) );
+		$this->assertFalse( Qdrant_API::has_pending_migration() );
+	}
+
+	/**
+	 * A site that moved before this update has no points under its URL:
+	 * the first check after the update uploads them again.
+	 */
+	public function test_site_moved_before_the_update_is_reuploaded() {
+		delete_option( Qdrant_API::SCHEMA );
+		delete_option( Qdrant_API::SITE );
+		$row = $this->seed( 5, 'Ours.' );
+		$this->point( 5, 'Ours.', 'https://old-domain.test' );
+
+		$this->assertTrue( Qdrant_API::has_pending_migration() );
+		$this->assertSame( 'WordPress', $this->storage_of( $row ) );
+		$this->assertSame( Qdrant_API::site_key(), get_option( Qdrant_API::SITE ) );
+	}
+
+	/**
+	 * A site whose points carry its URL needs no upload after the update.
+	 */
+	public function test_existing_points_are_kept_after_the_update() {
+		delete_option( Qdrant_API::SCHEMA );
+		delete_option( Qdrant_API::SITE );
+		$row = $this->seed( 5, 'Ours.' );
+		$this->point( 5, 'Ours.', set_url_scheme( get_site_url(), 'https' ) );
+
+		$this->assertFalse( Qdrant_API::has_pending_migration() );
+		$this->assertSame( 'Qdrant', $this->storage_of( $row ) );
+		$this->assertSame( [], $this->server->requests_to( 'PUT', '/points' ) );
+		$this->assertSame( Qdrant_API::site_key(), get_option( Qdrant_API::SITE ) );
+	}
+
+	/**
+	 * Chat only uses a Qdrant point whose text is still a processed local
+	 * chunk of the same source: a deleted source, an outdated version of an
+	 * edited one, or another site's point is dropped.
+	 */
+	public function test_chat_ignores_points_without_a_local_chunk() {
+		$this->seed( 5, 'Current text QUOKKA.' );
+		$this->seed_padding();
+		$this->point( 5, 'Current text QUOKKA.', get_site_url() );
+		$this->point( 5, 'Outdated text QUOKKA.', get_site_url() );
+		$this->point( 6, 'Deleted source QUOKKA.', get_site_url() );
+
+		$context = API::instance()->search_knowledge_base( [ 1.0, 0.0, 0.0 ], 0.3, 2000 );
+
+		$this->assertStringContainsString( 'Current text', $context );
+		$this->assertStringNotContainsString( 'Outdated text', $context );
+		$this->assertStringNotContainsString( 'Deleted source', $context );
+	}
+
+	/**
+	 * Sources deleted or removed while Qdrant was disconnected locally are
+	 * not in the collection after a reconnect, every surviving chunk is
+	 * uploaded once, and another site's points stay.
+	 */
+	public function test_reconnect_after_local_disconnect_removes_stale_points() {
+		$kept = $this->seed( 10, 'Kept.' );
+		$this->seed( 11, 'Deleted STALE-4410.' );
+		$this->seed( 12, 'Removed STALE-5521.' );
+		foreach ( [
+			10 => 'Kept.',
+			11 => 'Deleted STALE-4410.',
+			12 => 'Removed STALE-5521.',
+		] as $post_id => $content ) {
+			$this->point( $post_id, $content, get_site_url() );
+		}
+		$this->point( 11, 'Theirs.', self::OTHER_SITE );
+
+		$request = new WP_REST_Request( 'POST' );
+		$request->set_param( 'force', true );
+		API::instance()->qdrant_deactivate( $request );
+		$this->table->delete_by_post_id( 11 );
+		$remove = new WP_REST_Request( 'DELETE' );
+		$remove->set_param( 'id', 12 );
+		API::instance()->delete_data( $remove );
+
+		$this->assertTrue( $this->qdrant->init() );
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'Kept.' ], $this->contents_of( get_site_url() ) );
+		$this->assertSame( [ 'Theirs.' ], $this->contents_of( self::OTHER_SITE ) );
+		$this->assertSame( 'Qdrant', $this->storage_of( $kept ) );
+		$this->assertTrue( Qdrant_API::is_active() );
+	}
+
+	/**
+	 * Same after an authentication error made the integration inactive.
+	 */
+	public function test_reconnect_after_auth_error_removes_stale_points() {
+		$this->seed( 10, 'Kept.' );
+		$this->seed( 11, 'Deleted STALE-4410.' );
+		$this->point( 10, 'Kept.', get_site_url() );
+		$this->point( 11, 'Deleted STALE-4410.', get_site_url() );
+
+		$this->server->fail = [ 'POST /points/search' => [ 401, 'Unauthorized' ] ];
+		$this->assertWPError( $this->qdrant->search( [ 1.0, 0.0, 0.0 ], 0.3 ) );
+		$this->assertFalse( Qdrant_API::is_active() );
+		$this->server->fail = [];
+		$this->table->delete_by_post_id( 11 );
+
+		$this->assertTrue( $this->client()->init() );
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'Kept.' ], $this->contents_of( get_site_url() ) );
+	}
+
+	/**
+	 * Reconnecting to a new, empty cluster uploads every chunk, including
+	 * those the old cluster held.
+	 */
+	public function test_reconnect_to_a_new_cluster_uploads_every_chunk() {
+		$this->seed( 10, 'First.' );
+		$this->seed( 11, 'Second.' );
+		update_option( 'hyve_qdrant_status', 'inactive' );
+		$this->server->collections = [];
+
+		$this->assertTrue( $this->qdrant->init() );
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'First.', 'Second.' ], $this->contents_of( get_site_url() ) );
+	}
+
+	/**
+	 * When the clean-up fails the connection stays inactive and nothing
+	 * local changes, so the stale points cannot come back.
+	 */
+	public function test_reconnect_stays_inactive_when_cleanup_fails() {
+		$row = $this->seed( 10, 'Kept.' );
+		update_option( 'hyve_qdrant_status', 'inactive' );
+		$this->server->fail = [ 'POST /points/delete' => [ 500, 'boom' ] ];
+
+		$this->assertWPError( $this->qdrant->init() );
+
+		$this->assertFalse( Qdrant_API::is_active() );
+		$this->assertSame( 'Qdrant', $this->storage_of( $row ) );
+	}
+
+	/**
+	 * Switching to another cluster while connected uploads every chunk to
+	 * it; the old cluster's copy is out of reach.
+	 */
+	public function test_switching_cluster_while_connected_uploads_every_chunk() {
+		$row = $this->seed( 10, 'First.' );
+		$this->seed( 11, 'Second.' );
+		$this->save_endpoint( 'https://old-cluster.test' );
+		$this->server->collections = [];
+
+		$this->assertTrue( $this->qdrant->init() );
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'First.', 'Second.' ], $this->contents_of( get_site_url() ) );
+		$this->assertSame( 'Qdrant', $this->storage_of( $row ) );
+	}
+
+	/**
+	 * A batch still uploading to the old cluster when the admin switches
+	 * leaves its rows for the new cluster's migration.
+	 */
+	public function test_switch_during_a_migration_batch_uploads_its_rows_again() {
+		$row = $this->seed( 10, 'First.', 'WordPress' );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$new_server = new Hyve_Fake_Qdrant();
+		$new_client = new Qdrant_API( 'test-key', 'https://new-cluster.test' );
+		$new_server->attach( $new_client );
+
+		$this->server->before = function ( $method, $path ) use ( $new_client ) {
+			if ( 'PUT' === $method && '/collections/hyve/points' === $path ) {
+				$this->server->before = null;
+				$this->assertTrue( $new_client->init() );
+			}
+		};
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( 'WordPress', $this->storage_of( $row ) );
+
+		$this->set_singleton( $new_client );
+		$new_client->migrate_data();
+		remove_action( Qdrant_API::MIGRATE_HOOK, [ $new_client, 'migrate_data' ] );
+
+		$this->assertSame( [ 'First.' ], array_column( $new_server->payloads(), 'post_content' ) );
+		$this->assertSame( 'Qdrant', $this->storage_of( $row ) );
+	}
+
+	/**
+	 * Same when the URL changes while the batch is reading it for its points:
+	 * those points carry the old URL, so the rows are not marked.
+	 */
+	public function test_url_change_while_points_are_built_uploads_rows_again() {
+		$row   = $this->seed( 10, 'First.', 'WordPress' );
+		$fired = false;
+		$move  = function () {
+			return 'http://moved.test';
+		};
+		$read  = function ( $url ) use ( &$fired, $move ) {
+			if ( ! $fired ) {
+				$fired = true;
+				add_filter( 'option_siteurl', $move );
+				Qdrant_API::has_pending_migration();
+			}
+			return $url;
+		};
+		add_filter( 'site_url', $read );
+
+		try {
+			$this->qdrant->migrate_data();
+		} finally {
+			remove_filter( 'site_url', $read );
+		}
+
+		$this->assertTrue( $fired );
+		$this->assertSame( 'WordPress', $this->storage_of( $row ) );
+
+		$this->qdrant->migrate_data();
+		remove_filter( 'option_siteurl', $move );
+
+		// The filter moves mid-point, which a cached option never does: compare texts.
+		$this->assertSame( [ 'First.' ], array_values( array_unique( $this->contents_of( 'http://moved.test' ) ) ) );
+		$this->assertSame( 'Qdrant', $this->storage_of( $row ) );
+	}
+
+	/**
+	 * A worker built before a switch still holds the old cluster's client:
+	 * it must not upload there and mark the rows as moved.
+	 */
+	public function test_worker_built_before_a_switch_does_not_mark_rows() {
+		$row = $this->seed( 10, 'First.', 'WordPress' );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$new_server = new Hyve_Fake_Qdrant();
+		$new_client = new Qdrant_API( 'test-key', 'https://new-cluster.test' );
+		$new_server->attach( $new_client );
+
+		$this->assertTrue( $new_client->init() );
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( 'WordPress', $this->storage_of( $row ) );
+		$this->assertSame( [], $this->server->requests_to( 'PUT', '/points' ) );
+
+		$this->set_singleton( $new_client );
+		$new_client->migrate_data();
+		remove_action( Qdrant_API::MIGRATE_HOOK, [ $new_client, 'migrate_data' ] );
+
+		$this->assertSame( [ 'First.' ], array_column( $new_server->payloads(), 'post_content' ) );
+	}
+
+	/**
+	 * A switch that lands after the upload, just before the rows are marked,
+	 * still leaves them for the new cluster's migration.
+	 */
+	public function test_switch_before_rows_are_marked_uploads_them_again() {
+		$row = $this->seed( 10, 'First.', 'WordPress' );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$new_server = new Hyve_Fake_Qdrant();
+		$new_client = new Qdrant_API( 'test-key', 'https://new-cluster.test' );
+		$new_server->attach( $new_client );
+		$switched = false;
+		$switch   = function ( $query ) use ( &$switched, $new_client ) {
+			if ( ! $switched && preg_match( "/^UPDATE .*SET .*storage.* = 'Qdrant'/i", $query ) ) {
+				$switched = true;
+				$this->assertTrue( $new_client->init() );
+			}
+			return $query;
+		};
+		add_filter( 'query', $switch );
+
+		try {
+			$this->qdrant->migrate_data();
+		} finally {
+			remove_filter( 'query', $switch );
+		}
+
+		$this->assertTrue( $switched );
+		$this->assertSame( 'WordPress', $this->storage_of( $row ) );
+
+		$this->set_singleton( $new_client );
+		$new_client->migrate_data();
+		remove_action( Qdrant_API::MIGRATE_HOOK, [ $new_client, 'migrate_data' ] );
+
+		$this->assertSame( [ 'First.' ], array_column( $new_server->payloads(), 'post_content' ) );
+	}
+
+	/**
+	 * An authentication or not-found error from the cluster being switched
+	 * to says nothing about the working one, which stays connected.
+	 */
+	public function test_failed_switch_keeps_the_old_connection_active() {
+		$row = $this->seed( 10, 'Kept.' );
+		$this->save_endpoint( 'https://qdrant.test' );
+
+		foreach ( [
+			'POST /points/delete' => 403,
+			'GET /collections'    => 401,
+		] as $request => $status ) {
+			$new_server       = new Hyve_Fake_Qdrant();
+			$new_server->fail = [ $request => [ $status, 'refused' ] ];
+			$new_client       = new Qdrant_API( 'test-key', 'https://new-cluster.test' );
+			$new_server->attach( $new_client );
+
+			$this->assertWPError( $new_client->init() );
+			remove_action( Qdrant_API::MIGRATE_HOOK, [ $new_client, 'migrate_data' ] );
+
+			$this->assertTrue( Qdrant_API::is_active(), $request );
+			$this->assertSame( 'Qdrant', $this->storage_of( $row ) );
+			$this->assertSame( 'https://qdrant.test', Main::get_settings()['qdrant_endpoint'] );
+		}
+	}
+
+	/**
+	 * A switch whose clean-up fails keeps the old cluster, so the index
+	 * version recorded must stay the old cluster's.
+	 */
+	public function test_failed_switch_keeps_the_old_clusters_index_state() {
+		delete_option( Qdrant_API::SCHEMA );
+		$this->server->strict = true;
+		$this->point( 5, 'Ours.', get_site_url() );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$new_server       = new Hyve_Fake_Qdrant();
+		$new_server->fail = [ 'POST /points/delete' => [ 500, 'boom' ] ];
+		$new_client       = new Qdrant_API( 'test-key', 'https://new-cluster.test' );
+		$new_server->attach( $new_client );
+
+		$this->assertWPError( $new_client->init() );
+		remove_action( Qdrant_API::MIGRATE_HOOK, [ $new_client, 'migrate_data' ] );
+
+		$this->assertFalse( get_option( Qdrant_API::SCHEMA ) );
+		$this->assertSame( [ 'Ours.' ], array_column( $this->qdrant->search( [ 1.0, 0.0, 0.0 ], 0.3 ), 'post_content' ) );
+	}
+
+	/**
+	 * Same when the site URL changes while a batch uploads under the old one.
+	 */
+	public function test_url_change_during_a_migration_batch_uploads_its_rows_again() {
+		$row  = $this->seed( 10, 'First.', 'WordPress' );
+		$move = function () {
+			return 'http://moved.test';
+		};
+
+		$this->server->before = function ( $method, $path ) use ( $move ) {
+			if ( 'PUT' === $method && '/collections/hyve/points' === $path ) {
+				$this->server->before = null;
+				add_filter( 'option_siteurl', $move );
+				Qdrant_API::has_pending_migration();
+			}
+		};
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( 'WordPress', $this->storage_of( $row ) );
+
+		$this->qdrant->migrate_data();
+		remove_filter( 'option_siteurl', $move );
+
+		$this->assertSame( [ 'First.' ], $this->contents_of( 'http://moved.test' ) );
+		$this->assertSame( 'Qdrant', $this->storage_of( $row ) );
+	}
+
+	/**
+	 * The same cluster written with its default port is not a switch.
+	 */
+	public function test_same_cluster_with_explicit_port_is_not_a_switch() {
+		$row = $this->seed( 10, 'Kept.' );
+		$this->point( 10, 'Kept.', get_site_url() );
+		$this->save_endpoint( 'https://qdrant.test:6333' );
+
+		$this->assertTrue( $this->qdrant->init() );
+
+		$this->assertSame( [], $this->server->requests_to( 'POST', '/points/delete' ) );
+		$this->assertSame( 'Qdrant', $this->storage_of( $row ) );
+	}
+
+	/**
+	 * Store the endpoint the site was connected with.
+	 *
+	 * @param string $endpoint Endpoint.
+	 *
+	 * @return void
+	 */
+	private function save_endpoint( $endpoint ) {
+		$settings                    = Main::get_settings();
+		$settings['qdrant_api_key']  = 'test-key';
+		$settings['qdrant_endpoint'] = $endpoint;
+		Main::save_settings( $settings );
+	}
+
+	/**
+	 * Saving settings again on a live connection deletes nothing.
+	 */
+	public function test_resave_on_a_live_connection_deletes_nothing() {
+		$row = $this->seed( 10, 'Kept.' );
+		$this->point( 10, 'Kept.', get_site_url() );
+
+		$this->assertTrue( $this->qdrant->init() );
+
+		$this->assertSame( [], $this->server->requests_to( 'POST', '/points/delete' ) );
+		$this->assertSame( 'Qdrant', $this->storage_of( $row ) );
+		$this->assertSame( [ 'Kept.' ], $this->contents_of( get_site_url() ) );
+	}
+}
