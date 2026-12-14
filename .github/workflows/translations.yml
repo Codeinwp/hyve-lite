@@ -42,7 +42,7 @@ jobs:
         with:
           fail-on-changes: "false"
           openrouter-key: ${{ secrets.OPEN_ROUTER_API_KEY }}
-          openrouter-model: "google/gemini-2.5-flash"
+          openrouter-model: "google/gemini-3.5-flash-lite"
           base-pot-file: "hyve-lite-base/languages/hyve-lite.pot"
           target-pot-file: "hyve-lite-head/languages/hyve-lite.pot"
           github-token: ${{ secrets.BOT_TOKEN }}
