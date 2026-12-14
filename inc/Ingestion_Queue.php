@@ -857,17 +857,7 @@ class Ingestion_Queue {
 	 * @return string|false
 	 */
 	private function lock( $post_id ) {
-		global $wpdb;
-		$key = 'hyve_ingest_lock_' . $post_id;
-		$old = get_option( $key );
-		if ( is_string( $old ) && (int) $old < time() - DB_Table::PROCESSING_STALL ) {
-			$this->unlock( $post_id, $old );
-		}
-		$value   = time() . ':' . wp_generate_uuid4();
-		$claimed = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO $wpdb->options (option_name, option_value, autoload) VALUES (%s, %s, 'no')", $key, $value ) );
-		wp_cache_delete( $key, 'options' );
-		wp_cache_delete( 'notoptions', 'options' );
-		return 1 === $claimed ? $value : false;
+		return Lease::acquire( 'hyve_ingest_lock_' . $post_id, DB_Table::PROCESSING_STALL );
 	}
 
 	/**
@@ -878,9 +868,6 @@ class Ingestion_Queue {
 	 * @return void
 	 */
 	private function unlock( $post_id, $lease ) {
-		global $wpdb;
-		$key = 'hyve_ingest_lock_' . $post_id;
-		$wpdb->query( $wpdb->prepare( "DELETE FROM $wpdb->options WHERE option_name = %s AND option_value = %s", $key, $lease ) );
-		wp_cache_delete( $key, 'options' );
+		Lease::release( 'hyve_ingest_lock_' . $post_id, $lease );
 	}
 }

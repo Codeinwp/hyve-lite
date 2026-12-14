@@ -846,66 +846,92 @@ class API extends BaseAPI {
 			}
 		}
 
-		// A hosted copy an earlier disconnect could not delete goes first, or
-		// chat would serve content removed while self-hosted.
-		// Checked whatever the stored mode: a save prepared before a Clear landed
-		// still has Connect on.
-		$hosted_wiped = false;
+		// A save with Connect on holds the Connect lease until it is stored, so
+		// a disconnect can't land between its checks and its write.
+		$lease = null;
 
-		if ( Hyve_Connect::MODE_CONNECT === $mode && $this->table->connect_wipe_pending() ) {
-			$wiped = $this->table->connect_wipe();
+		if ( Hyve_Connect::MODE_CONNECT === $mode ) {
+			$lease = DB_Table::connect_lease();
 
-			if ( is_wp_error( $wiped ) ) {
-				if ( 'connect_wipe_busy' === $wiped->get_error_code() ) {
-					$message = $wiped->get_error_message();
-				} elseif ( $this->connect_is_unreachable( $wiped ) ) {
-					$message = __( "Your previous hosted knowledge base still has to be deleted, and Hyve Connect can't be reached to do it. Try again in a few minutes.", 'hyve-lite' );
-				} else {
-					$message = Hyve_Connect::user_message( $wiped );
+			if ( false === $lease ) {
+				return $this->settings_response( [ 'error' => __( 'Another change to Hyve Connect is being saved. Try again in a moment.', 'hyve-lite' ) ] );
+			}
+		}
+
+		try {
+			// A Clear landed after this request read the settings: saving them
+			// would turn Connect back on.
+			if ( Hyve_Connect::MODE_CONNECT === $prev_mode ) {
+				wp_cache_delete( 'hyve_settings', 'options' );
+				wp_cache_delete( 'alloptions', 'options' );
+				$stored = get_option( 'hyve_settings', [] );
+
+				if ( ! is_array( $stored ) || Hyve_Connect::MODE_CONNECT !== ( $stored['ai_mode'] ?? Hyve_Connect::MODE_SELF ) ) {
+					return $this->settings_response( [ 'error' => __( 'Hyve Connect was turned off while you were saving. Reload the page and try again.', 'hyve-lite' ) ] );
+				}
+			}
+
+			// A hosted copy an earlier disconnect could not delete goes first, or
+			// chat would serve content removed while self-hosted.
+			$hosted_wiped = false;
+
+			if ( Hyve_Connect::MODE_CONNECT === $mode && $this->table->connect_wipe_pending() ) {
+				$wiped = $this->table->connect_wipe_held();
+
+				if ( is_wp_error( $wiped ) ) {
+					return $this->settings_response(
+						[
+							'error' => $this->connect_is_unreachable( $wiped )
+								? __( "Your previous hosted knowledge base still has to be deleted, and Hyve Connect can't be reached to do it. Try again in a few minutes.", 'hyve-lite' )
+								: Hyve_Connect::user_message( $wiped ),
+						]
+					);
 				}
 
-				return $this->settings_response( [ 'error' => $message ] );
+				$hosted_wiped = true;
 			}
 
-			$hosted_wiped = true;
-		}
+			if ( ! Encryption::has_key_changed() && ! Encryption::ensure_key_check() ) {
+				return $this->settings_response( [ 'error' => __( 'Unable to prepare encryption for connection credentials.', 'hyve-lite' ) ] );
+			}
 
-		if ( ! Encryption::has_key_changed() && ! Encryption::ensure_key_check() ) {
-			return $this->settings_response( [ 'error' => __( 'Unable to prepare encryption for connection credentials.', 'hyve-lite' ) ] );
-		}
+			if ( ! Main::save_settings( $settings ) ) {
+				return $this->settings_response( [ 'error' => __( 'Unable to encrypt connection credentials.', 'hyve-lite' ) ] );
+			}
 
-		if ( ! Main::save_settings( $settings ) ) {
-			return $this->settings_response( [ 'error' => __( 'Unable to encrypt connection credentials.', 'hyve-lite' ) ] );
-		}
+			Encryption::maybe_reset_key_check();
 
-		Encryption::maybe_reset_key_check();
+			// Switching into Connect: push any existing self-hosted content up to the
+			// platform so the site does not start with an empty hosted KB. Runs on a
+			// cron batch; fresh/empty sites are a no-op.
+			if ( Hyve_Connect::MODE_CONNECT === $mode && ( Hyve_Connect::MODE_CONNECT !== $prev_mode || $hosted_wiped ) ) {
+				Hyve_Connect::flush_stats();
+				$this->table->connect_start_sync();
+			}
 
-		// Switching into Connect: push any existing self-hosted content up to the
-		// platform so the site does not start with an empty hosted KB. Runs on a
-		// cron batch; fresh/empty sites are a no-op.
-		if ( Hyve_Connect::MODE_CONNECT === $mode && ( Hyve_Connect::MODE_CONNECT !== $prev_mode || $hosted_wiped ) ) {
-			Hyve_Connect::flush_stats();
-			$this->table->connect_start_sync();
-		}
+			// Reconcile the dashboard service-error notice with the key that was just
+			// saved — only now that the save has actually landed (no earlier exit can
+			// leave a notice for an unsaved key). Clear any stale notice first, then
+			// re-record one for the new key when its error is actionable (a no-op for
+			// transient codes such as rate limits). See Codeinwp/hyve#149.
+			if ( $key_validated ) {
+				delete_option( OpenAI::ERROR_OPTION_KEY );
 
-		// Reconcile the dashboard service-error notice with the key that was just
-		// saved — only now that the save has actually landed (no earlier exit can
-		// leave a notice for an unsaved key). Clear any stale notice first, then
-		// re-record one for the new key when its error is actionable (a no-op for
-		// transient codes such as rate limits). See Codeinwp/hyve#149.
-		if ( $key_validated ) {
-			delete_option( OpenAI::ERROR_OPTION_KEY );
+				if ( null !== $api_key_error ) {
+					OpenAI::instance()->save_service_error( $api_key_error );
+				}
+			}
 
-			if ( null !== $api_key_error ) {
-				OpenAI::instance()->save_service_error( $api_key_error );
+			if ( ! empty( $api_warning ) ) {
+				return $this->settings_response( [ 'warning' => $api_warning ] );
+			}
+
+			return $this->settings_response( [ 'success' => __( 'Settings updated.', 'hyve-lite' ) ] );
+		} finally {
+			if ( is_string( $lease ) ) {
+				Lease::release( DB_Table::CONNECT_WIPE_LOCK, $lease );
 			}
 		}
-
-		if ( ! empty( $api_warning ) ) {
-			return $this->settings_response( [ 'warning' => $api_warning ] );
-		}
-
-		return $this->settings_response( [ 'success' => __( 'Settings updated.', 'hyve-lite' ) ] );
 	}
 
 	/**
@@ -1649,7 +1675,10 @@ class API extends BaseAPI {
 	 *
 	 * `import`: pull the hosted content back into local rows (no re-embed, the
 	 * model matches), then remove the hosted copy. `clear`: delete everything
-	 * locally and on the platform. Both flip the mode back to self-hosted.
+	 * locally and on the platform. Both leave Connect on success. While the
+	 * platform is unreachable, `clear` still leaves and retries the hosted
+	 * delete in the background, and `import` is refused. Any other platform
+	 * error refuses both, and the site stays connected.
 	 *
 	 * @param \WP_REST_Request<array<string, mixed>> $request Request object.
 	 *
@@ -1663,6 +1692,29 @@ class API extends BaseAPI {
 		if ( is_string( $blocked ) && '' !== $blocked ) {
 			return rest_ensure_response( [ 'error' => $blocked ] );
 		}
+
+		// Held throughout, so a settings save can't turn Connect back on midway.
+		$lease = DB_Table::connect_lease();
+
+		if ( false === $lease ) {
+			return rest_ensure_response( [ 'error' => __( 'Another change to Hyve Connect is being saved. Try again in a moment.', 'hyve-lite' ) ] );
+		}
+
+		try {
+			return $this->connect_disconnect_held( $mode );
+		} finally {
+			Lease::release( DB_Table::CONNECT_WIPE_LOCK, $lease );
+		}
+	}
+
+	/**
+	 * Run connect_disconnect() under the Connect lease.
+	 *
+	 * @param string $mode 'import' or 'clear'.
+	 *
+	 * @return \WP_REST_Response
+	 */
+	private function connect_disconnect_held( $mode ) {
 
 		// Paused while the hosted copy is read and deleted; a refused disconnect resumes it.
 		$sync_at = wp_next_scheduled( DB_Table::CONNECT_SYNC_HOOK );
@@ -2305,12 +2357,19 @@ class API extends BaseAPI {
 		$candidates = [];
 
 		foreach ( array_slice( $matched, 0, $limit ) as $article ) {
+			// Read live: the cached vectors and text can outlive a removed or
+			// withdrawn row.
+			$post_id = $this->table->get_post_id( $article['id'] );
+
+			if ( null === $post_id ) {
+				continue;
+			}
+
+			$post_id      = (int) $post_id;
 			$article_data = $this->table->get_post_data( $article['id'] );
 			if ( empty( $article_data ) ) {
 				continue;
 			}
-
-			$post_id = (int) $this->table->get_post_id( $article['id'] );
 
 			$candidates[] = [
 				'key'     => self::candidate_key( $post_id, (string) $article_data['post_content'] ),

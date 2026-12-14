@@ -177,7 +177,8 @@ class DB_Table {
 	const CONNECT_WIPE_HOOK = 'hyve_lite_connect_wipe';
 
 	/**
-	 * Lease held while a hosted wipe runs, so a retry and a re-enable never overlap.
+	 * Lease held while a hosted wipe or a change of Connect mode runs (a
+	 * disconnect, a settings save with Connect on), so none of them overlap.
 	 *
 	 * @var string
 	 */
@@ -1086,7 +1087,7 @@ class DB_Table {
 		}
 
 		// Only published and private posts are indexed; withdrawal removes the rest.
-		if ( empty( $args['create'] ) && ! empty( $args['post_id'] ) && ! self::is_indexable_status( (string) get_post_status( (int) $args['post_id'] ) ) ) {
+		if ( empty( $args['create'] ) && ! empty( $args['post_id'] ) && ! self::may_index( (int) $args['post_id'] ) ) {
 			return new \WP_Error( 'source_not_public', __( 'Only published or private content can be added to the knowledge base.', 'hyve-lite' ) );
 		}
 
@@ -1652,7 +1653,7 @@ class DB_Table {
 		foreach ( $post_ids as $post_id ) {
 			$post_id = (int) $post_id;
 
-			if ( $post_id <= 0 || ! self::is_indexable_status( (string) get_post_status( $post_id ) ) ) {
+			if ( $post_id <= 0 || ! self::may_index( $post_id ) ) {
 				continue;
 			}
 
@@ -2692,6 +2693,10 @@ class DB_Table {
 	 * @return bool
 	 */
 	public function connect_wipe_pending() {
+		// Read fresh: another request may have recorded or settled it.
+		wp_cache_delete( self::CONNECT_WIPE_OPTION, 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
+
 		return false !== get_option( self::CONNECT_WIPE_OPTION );
 	}
 
@@ -2712,50 +2717,68 @@ class DB_Table {
 	 * per-source delete. On failure, the retry backs off from five minutes
 	 * up to a day.
 	 *
-	 * Runs under a lease, so a retry and a re-enable never overlap: a wipe
-	 * landing after the new sync would delete it.
+	 * Runs under the Connect lease, so a retry and a re-enable never overlap:
+	 * a wipe landing after the new sync would delete it.
 	 *
 	 * @return true|\WP_Error
 	 */
 	public function connect_wipe() {
-		$lease = $this->connect_wipe_lock();
+		$lease = self::connect_lease();
 
 		if ( false === $lease ) {
 			return new \WP_Error( 'connect_wipe_busy', __( 'Your previous hosted knowledge base is being deleted. Try again in a minute.', 'hyve-lite' ) );
 		}
 
 		try {
-			// Another request may have settled it since this one read it.
-			wp_cache_delete( self::CONNECT_WIPE_OPTION, 'options' );
-			wp_cache_delete( 'notoptions', 'options' );
-			$state = get_option( self::CONNECT_WIPE_OPTION );
-
-			if ( ! is_array( $state ) ) {
-				return true;
-			}
-
-			$deleted = Hyve_Connect::instance()->kb_delete_all();
-
-			if ( is_wp_error( $deleted ) ) {
-				$attempts = (int) ( $state['attempts'] ?? 0 ) + 1;
-
-				update_option( self::CONNECT_WIPE_OPTION, [ 'attempts' => $attempts ], false );
-				wp_clear_scheduled_hook( self::CONNECT_WIPE_HOOK );
-				wp_schedule_single_event( time() + (int) min( DAY_IN_SECONDS, 5 * MINUTE_IN_SECONDS * ( 2 ** min( $attempts, 10 ) ) ), self::CONNECT_WIPE_HOOK );
-
-				return $deleted;
-			}
-
-			delete_option( self::CONNECT_WIPE_OPTION );
-			delete_option( self::CONNECT_DELETE_OPTION );
-			wp_clear_scheduled_hook( self::CONNECT_WIPE_HOOK );
-			wp_clear_scheduled_hook( self::CONNECT_DELETE_HOOK );
-			Hyve_Connect::flush_stats();
-
-			return true;
+			return $this->connect_wipe_held();
 		} finally {
-			$this->connect_wipe_unlock( $lease );
+			Lease::release( self::CONNECT_WIPE_LOCK, $lease );
 		}
+	}
+
+	/**
+	 * Run connect_wipe() for a caller that already holds the Connect lease.
+	 *
+	 * @return true|\WP_Error
+	 */
+	public function connect_wipe_held() {
+		// Another request may have settled it since this one read it.
+		wp_cache_delete( self::CONNECT_WIPE_OPTION, 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
+		$state = get_option( self::CONNECT_WIPE_OPTION );
+
+		if ( ! is_array( $state ) ) {
+			return true;
+		}
+
+		$deleted = Hyve_Connect::instance()->kb_delete_all();
+
+		if ( is_wp_error( $deleted ) ) {
+			$attempts = (int) ( $state['attempts'] ?? 0 ) + 1;
+
+			update_option( self::CONNECT_WIPE_OPTION, [ 'attempts' => $attempts ], false );
+			wp_clear_scheduled_hook( self::CONNECT_WIPE_HOOK );
+			wp_schedule_single_event( time() + (int) min( DAY_IN_SECONDS, 5 * MINUTE_IN_SECONDS * ( 2 ** min( $attempts, 10 ) ) ), self::CONNECT_WIPE_HOOK );
+
+			return $deleted;
+		}
+
+		delete_option( self::CONNECT_WIPE_OPTION );
+		delete_option( self::CONNECT_DELETE_OPTION );
+		wp_clear_scheduled_hook( self::CONNECT_WIPE_HOOK );
+		wp_clear_scheduled_hook( self::CONNECT_DELETE_HOOK );
+		Hyve_Connect::flush_stats();
+
+		return true;
+	}
+
+	/**
+	 * Claim the Connect lease (see CONNECT_WIPE_LOCK).
+	 *
+	 * @return string|false The lease, or false while another request holds it.
+	 */
+	public static function connect_lease() {
+		return Lease::acquire( self::CONNECT_WIPE_LOCK, self::CONNECT_WIPE_LOCK_TTL );
 	}
 
 	/**
@@ -2787,44 +2810,6 @@ class DB_Table {
 		if ( $this->connect_wipe_pending() && ! Hyve_Connect::is_active() && ! wp_next_scheduled( self::CONNECT_WIPE_HOOK ) ) {
 			wp_schedule_single_event( time(), self::CONNECT_WIPE_HOOK );
 		}
-	}
-
-	/**
-	 * Claim the wipe lease, taking over an abandoned one.
-	 *
-	 * @return string|false The lease, or false while another request holds it.
-	 */
-	private function connect_wipe_lock() {
-		global $wpdb;
-
-		wp_cache_delete( self::CONNECT_WIPE_LOCK, 'options' );
-		$held = get_option( self::CONNECT_WIPE_LOCK );
-
-		if ( is_string( $held ) && (int) $held < time() - self::CONNECT_WIPE_LOCK_TTL ) {
-			$this->connect_wipe_unlock( $held );
-		}
-
-		$lease = time() . ':' . wp_generate_uuid4();
-		// add_option() can overwrite a concurrent insert through ON DUPLICATE KEY UPDATE.
-		$claimed = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO $wpdb->options (option_name, option_value, autoload) VALUES (%s, %s, 'no')", self::CONNECT_WIPE_LOCK, $lease ) );
-		wp_cache_delete( self::CONNECT_WIPE_LOCK, 'options' );
-		wp_cache_delete( 'notoptions', 'options' );
-
-		return 1 === $claimed ? $lease : false;
-	}
-
-	/**
-	 * Release a wipe lease, only if it is still the one stored.
-	 *
-	 * @param string $lease The lease.
-	 *
-	 * @return void
-	 */
-	private function connect_wipe_unlock( $lease ) {
-		global $wpdb;
-
-		$wpdb->query( $wpdb->prepare( "DELETE FROM $wpdb->options WHERE option_name = %s AND option_value = %s", self::CONNECT_WIPE_LOCK, $lease ) );
-		wp_cache_delete( self::CONNECT_WIPE_LOCK, 'options' );
 	}
 
 	/**
@@ -3560,6 +3545,18 @@ class DB_Table {
 	public static function source_is_public( $post_id ) {
 		clean_post_cache( $post_id );
 
+		return self::may_index( $post_id );
+	}
+
+	/**
+	 * Whether a source may be indexed: its type doesn't follow a status
+	 * (attachments, `hyve_docs`), or it is published or private.
+	 *
+	 * @param int $post_id Source post ID.
+	 *
+	 * @return bool
+	 */
+	private static function may_index( $post_id ) {
 		return ! self::tracks_status( (string) get_post_type( $post_id ) ) || self::is_indexable_status( (string) get_post_status( $post_id ) );
 	}
 

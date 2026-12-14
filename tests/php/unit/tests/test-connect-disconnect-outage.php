@@ -583,4 +583,45 @@ class ConnectDisconnectOutageTest extends WP_UnitTestCase {
 		unregister_post_type( 'hyve_test_hidden' );
 		$this->assertSame( '', get_post_meta( $hidden, '_hyve_added', true ) );
 	}
+
+	/**
+	 * A Connect settings save that read the settings before a Clear landed
+	 * is refused instead of turning Connect back on.
+	 */
+	public function test_settings_save_prepared_before_a_clear_is_refused() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		$clear = function ( $rules ) {
+			// The Clear lands while this save is validating.
+			$settings            = get_option( 'hyve_settings' );
+			$settings['ai_mode'] = Hyve_Connect::MODE_SELF;
+			update_option( 'hyve_settings', $settings );
+			DB_Table::instance()->connect_mark_wipe_pending();
+			return $rules;
+		};
+		add_filter( 'hyve_settings_validation', $clear );
+		$request = new WP_REST_Request( 'POST', '/hyve/v1/settings' );
+		$request->set_param( 'data', [ 'welcome_message' => 'Hi there' ] );
+
+		$response = API::instance()->update_settings( $request )->get_data();
+		remove_filter( 'hyve_settings_validation', $clear );
+
+		$this->assertArrayHasKey( 'error', $response );
+		$this->assertSame( Hyve_Connect::MODE_SELF, $this->mode() );
+		$this->assertTrue( DB_Table::instance()->connect_wipe_pending() );
+	}
+
+	/**
+	 * A disconnect waits for no one: while a Connect settings save holds the
+	 * lease, it is refused and the site stays connected.
+	 */
+	public function test_disconnect_is_refused_while_a_settings_save_runs() {
+		$this->connected_site();
+		$this->hold_wipe_lock();
+
+		$response = $this->disconnect( 'clear' );
+
+		$this->assertArrayHasKey( 'error', $response );
+		$this->assertSame( Hyve_Connect::MODE_CONNECT, $this->mode() );
+		$this->assertNotContains( 'delete:all', $this->calls );
+	}
 }

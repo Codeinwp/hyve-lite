@@ -1104,4 +1104,91 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 		$this->assertSame( 1, $this->rows( $post_id ) );
 		unregister_post_type( 'hyve_test_hidden' );
 	}
+
+	/**
+	 * Attachments don't follow a status of their own: one attached to a
+	 * draft can still be added and queued for Hyve Connect.
+	 */
+	public function test_attachments_can_be_added_and_queued() {
+		update_option(
+			'hyve_settings',
+			[
+				'ai_mode' => Hyve_Connect::MODE_SELF,
+				'api_key' => 'sk-test',
+			]
+		);
+		$this->set_openai( null );
+		$parent     = self::factory()->post->create( [ 'post_status' => 'draft' ] );
+		$attachment = self::factory()->attachment->create_object(
+			[
+				'file'           => 'guide.pdf',
+				'post_mime_type' => 'application/pdf',
+				'post_parent'    => $parent,
+				'post_content'   => 'The guide covers HYVEGUIDE12.',
+			]
+		);
+
+		$this->assertTrue( DB_Table::instance()->add_post( $attachment, 'add' ) );
+
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		$queued = self::factory()->attachment->create_object(
+			[
+				'file'           => 'map.pdf',
+				'post_mime_type' => 'application/pdf',
+				'post_parent'    => $parent,
+				'post_content'   => 'The map shows HYVEMAP7.',
+			]
+		);
+		$this->assertSame( 1, DB_Table::instance()->connect_enqueue_posts( [ $queued ] ) );
+	}
+
+	/**
+	 * Embeddings a chat request cached after a withdrawal (it selected them
+	 * just before) never put the withdrawn text in the prompt.
+	 */
+	public function test_withdrawn_rows_cached_by_a_running_chat_are_not_served() {
+		update_option(
+			'hyve_settings',
+			[
+				'ai_mode' => Hyve_Connect::MODE_SELF,
+				'api_key' => 'sk-test',
+			]
+		);
+		$this->set_openai( null );
+		global $wpdb;
+		$withdrawn = $this->indexed_post( 'The launch code is HYVEMARKERA7731.' );
+		// Two weaker matches, so the knowledge base exceeds the budget below.
+		foreach ( [ 'Our opening hours are HYVEKEPTB4410.', 'Parking is free on HYVEKEPTC22.' ] as $text ) {
+			$kept = $this->indexed_post( $text );
+			$wpdb->update( $wpdb->prefix . 'hyve', [ 'embeddings' => wp_json_encode( [ 0.6, 0.8, 0.0 ] ) ], [ 'post_id' => $kept ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		}
+
+		// A chat request selected the rows and read their text before the withdrawal...
+		$table = DB_Table::instance();
+		$rows  = $table->get_embeddings( 0, 50 );
+		foreach ( $rows as $row ) {
+			$table->get_post_data( (int) $row->id );
+		}
+
+		$this->move( $withdrawn, 'draft' );
+
+		// ...and wrote its page to the cache after it.
+		$set_cache = new ReflectionMethod( DB_Table::class, 'set_cache' );
+		$set_cache->setAccessible( true );
+		$set_cache->invoke( $table, 'hyve_embeddings_0_50', $rows );
+
+		// Below the whole knowledge base, so chat searches the cached vectors.
+		$budget = function () {
+			return 20;
+		};
+		add_filter( 'hyve_chat_context_token_limit', $budget );
+		$request = new WP_REST_Request( 'POST', '/hyve/v1/chat' );
+		$request->set_param( 'message', 'What is the launch code?' );
+		$request->set_param( 'thread_id', 'conv_local' );
+		$response = API::instance()->send_chat( $request )->get_data();
+		remove_filter( 'hyve_chat_context_token_limit', $budget );
+
+		$this->assertArrayNotHasKey( 'error', $response );
+		$this->assertStringNotContainsString( 'HYVEMARKERA7731', $response['content'] );
+	}
 }
