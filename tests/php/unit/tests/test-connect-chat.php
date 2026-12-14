@@ -151,6 +151,9 @@ class ConnectChatTest extends WP_UnitTestCase {
 
 		$sent = API::instance()->send_chat( $send )->get_data();
 
+		// Only administrators get the chat context back, on every path.
+		$this->assertArrayNotHasKey( 'content', $sent );
+
 		$poll = new WP_REST_Request( 'GET', '/hyve/v1/chat' );
 		$poll->set_param( 'run_id', $sent['query_run'] );
 

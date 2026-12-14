@@ -3240,8 +3240,7 @@ class API extends BaseAPI {
 					'thread_id'    => $prepared['thread_id'],
 					'record_id'    => $request_record,
 					'stream_token' => $token,
-					'content'      => $prepared['context'],
-				]
+				] + $this->context_for_caller( $prepared['context'] )
 			);
 		}
 
@@ -3277,9 +3276,21 @@ class API extends BaseAPI {
 				'thread_id' => $thread_id,
 				'query_run' => $query_run,
 				'record_id' => $record_id ? $record_id : null,
-				'content'   => $prepared['context'],
-			]
+			] + $this->context_for_caller( $prepared['context'] )
 		);
+	}
+
+	/**
+	 * The assembled chat context, for the response to an administrator (the
+	 * dashboard preview) only: visitors never read it, and it carries
+	 * knowledge base and page text the model was sent, not the answer.
+	 *
+	 * @param string $context Assembled context.
+	 *
+	 * @return array{content?: string}
+	 */
+	private function context_for_caller( string $context ): array {
+		return current_user_can( 'manage_options' ) ? [ 'content' => $context ] : [];
 	}
 
 	/**
@@ -3385,8 +3396,7 @@ class API extends BaseAPI {
 				'thread_id' => $thread_id,
 				'query_run' => $token,
 				'record_id' => $record_id ? $record_id : null,
-				'content'   => '',
-			]
+			] + $this->context_for_caller( '' )
 		);
 	}
 

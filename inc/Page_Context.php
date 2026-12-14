@@ -96,14 +96,6 @@ class Page_Context {
 	/**
 	 * Resolve the page a chat request was sent from.
 	 *
-	 * The widget sends the browser URL; only same-origin URLs are accepted
-	 * (this is a public endpoint that can trigger a server-side fetch, so
-	 * anything else would make the site an SSRF proxy). A URL that resolves
-	 * to a post keeps the full post treatment - chunk pinning, indexed check,
-	 * post-keyed cache - and only publicly viewable, non-password-protected
-	 * content qualifies. Loop pages (home, archives) resolve to no post and
-	 * are handled as a plain URL.
-	 *
 	 * @param \WP_REST_Request<array<string, mixed>> $request Chat request.
 	 *
 	 * @return array{id:int,title:string,url:string,indexed:bool}|null
@@ -119,20 +111,72 @@ class Page_Context {
 			return null;
 		}
 
+		return $this->resolve( $url );
+	}
+
+	/**
+	 * Whether a URL is a page of this site that page context may fetch: a
+	 * publicly viewable post, or a public view WordPress serves without one.
+	 *
+	 * The same rules as for_request(), whether or not the feature is on. Pro
+	 * checks each page-context redirect hop with it.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string $url Absolute URL.
+	 *
+	 * @return bool
+	 */
+	public static function is_public_view( string $url ): bool {
+		return null !== self::instance()->resolve( $url );
+	}
+
+	/**
+	 * Resolve a visitor-supplied URL to a page.
+	 *
+	 * Only same-origin URLs are accepted: this is a public endpoint that can
+	 * trigger a server-side fetch. A URL that resolves to a post keeps the
+	 * full post treatment - chunk pinning, indexed check, post-keyed cache -
+	 * and only publicly viewable, non-password-protected content qualifies.
+	 * Other URLs must be a public view WordPress serves (home, an archive,
+	 * search), handled as a plain URL; any other path on the origin may be
+	 * served by the web server itself, which trusts the site's own address.
+	 *
+	 * @param string $url The URL sent by the widget.
+	 *
+	 * @return array{id:int,title:string,url:string,indexed:bool}|null
+	 */
+	private function resolve( string $url ) {
+		// PHP's URL parser turns these into "_", hiding them from later checks.
+		if ( 1 === preg_match( '/[\x00-\x20\x7f]/', $url ) ) {
+			return null;
+		}
+
 		$validated = $this->validate_same_origin( $url );
 
 		if ( null === $validated ) {
 			return null;
 		}
 
-		$post_id = function_exists( 'wpcom_vip_url_to_postid' )
-			? wpcom_vip_url_to_postid( $validated['with_query'] )
-			: url_to_postid( $validated['with_query'] ); // phpcs:ignore WordPressVIPMinimum.Functions.RestrictedFunctions.url_to_postid_url_to_postid -- Cached VIP variant used when available.
+		$post_id = $this->post_id( $validated['with_query'] );
+
+		// A post id in the query string (?p=, ?page_id=) vouches only for the
+		// home path; elsewhere the path alone must name the same post.
+		if ( $post_id && $validated['clean'] !== $validated['with_query'] && ! $this->is_home_path( $validated['path'] ) && $this->post_id( $validated['clean'] ) !== $post_id ) {
+			return null;
+		}
+
+		// url_to_postid() reads such an id anywhere in the URL, the path
+		// included (/x/&p=4). Slugs never carry "&" or "=", so a path that
+		// does names no post.
+		if ( $post_id && 1 === preg_match( '#[?&](?:p|page_id|attachment_id)=\d#', $validated['path'] ) ) {
+			return null;
+		}
 
 		if ( $post_id ) {
 			$post = get_post( $post_id );
 
-			if ( ! $post instanceof \WP_Post || ! is_post_publicly_viewable( $post ) || ! empty( $post->post_password ) ) {
+			if ( ! $post instanceof \WP_Post || ! is_post_publicly_viewable( $post ) || ! empty( $post->post_password ) || ! $this->is_post_view( $validated['path'] ) ) {
 				return null;
 			}
 
@@ -144,9 +188,12 @@ class Page_Context {
 			];
 		}
 
-		// No post behind the URL: a loop page (home, archive). The query
-		// string is dropped so pagination/filter variants share one cache
-		// entry and callers cannot mint unbounded cache keys.
+		if ( ! $this->is_loop_view( $validated['path'] ) ) {
+			return null;
+		}
+
+		// A loop page (home, archive). The query string is dropped so
+		// filter variants share one cache entry.
 		return [
 			'id'      => 0,
 			'title'   => '',
@@ -157,16 +204,19 @@ class Page_Context {
 
 	/**
 	 * Validate that a visitor-supplied URL points at this site and rebuild it
-	 * from its parsed parts.
+	 * on the site's own origin.
 	 *
-	 * The host and port must match the site's own; the scheme is replaced
-	 * with the site's scheme rather than compared, so mixed http/https
-	 * front-ends behind proxies still validate. Userinfo, fragments and (for
-	 * the clean form) query strings never survive the rebuild.
+	 * The host and port (a scheme's default port counting as none) must
+	 * match the site's own; the scheme is replaced with the site's scheme
+	 * rather than compared, so mixed http/https front-ends behind proxies
+	 * still validate. The path must sit under the
+	 * site's home path and reach the server as written (see
+	 * is_literal_path()). Userinfo, fragments and (for the clean form) query
+	 * strings never survive the rebuild.
 	 *
 	 * @param string $url The URL sent by the widget.
 	 *
-	 * @return array{clean:string,with_query:string}|null Null when the URL is not same-origin.
+	 * @return array{clean:string,with_query:string,path:string}|null Null when the URL is not same-origin.
 	 */
 	private function validate_same_origin( $url ) {
 		$parts = wp_parse_url( $url );
@@ -184,21 +234,374 @@ class Page_Context {
 			return null;
 		}
 
-		$url_port  = isset( $parts['port'] ) ? (int) $parts['port'] : 0;
-		$home_port = isset( $home['port'] ) ? (int) $home['port'] : 0;
+		$url_port  = $this->explicit_port( $parts );
+		$home_port = $this->explicit_port( $home );
 
 		if ( $url_port !== $home_port ) {
 			return null;
 		}
 
-		$origin = ( isset( $home['scheme'] ) ? $home['scheme'] : 'http' ) . '://' . $parts['host'] . ( $url_port ? ':' . $url_port : '' );
-		$path   = isset( $parts['path'] ) ? $parts['path'] : '/';
+		$path = isset( $parts['path'] ) && '' !== $parts['path'] ? $parts['path'] : '/';
+
+		if ( ! $this->is_literal_path( $path ) || ! $this->is_under_home( $path ) ) {
+			return null;
+		}
+
+		// Spelled as home_url() is, which url_to_postid() compares against.
+		$origin = ( isset( $home['scheme'] ) ? $home['scheme'] : 'http' ) . '://' . $home['host'] . ( isset( $home['port'] ) ? ':' . $home['port'] : '' );
 		$clean  = $origin . $path;
 
 		return [
 			'clean'      => $clean,
 			'with_query' => $clean . ( isset( $parts['query'] ) ? '?' . $parts['query'] : '' ),
+			'path'       => $path,
 		];
+	}
+
+	/**
+	 * A parsed URL's port, or 0 when it has none or names its scheme's
+	 * default: HTTP clients drop a default port, so both mean the same.
+	 *
+	 * @param array<string, int|string> $parts Parsed URL.
+	 *
+	 * @return int
+	 */
+	private function explicit_port( array $parts ): int {
+		$port     = isset( $parts['port'] ) ? (int) $parts['port'] : 0;
+		$defaults = [
+			'http'  => 80,
+			'https' => 443,
+		];
+		$scheme   = isset( $parts['scheme'] ) ? strtolower( (string) $parts['scheme'] ) : '';
+
+		return isset( $defaults[ $scheme ] ) && $defaults[ $scheme ] === $port ? 0 : $port;
+	}
+
+	/**
+	 * Whether a URL path reaches the server as written. Dot segments (also
+	 * percent-encoded) are collapsed by the HTTP client after any check;
+	 * encoded slashes, backslashes, empty segments and control bytes are read
+	 * differently by different servers. Browsers send none of them.
+	 *
+	 * @param string $path URL path.
+	 *
+	 * @return bool
+	 */
+	private function is_literal_path( string $path ): bool {
+		if ( 1 === preg_match( '#[\x00-\x20\x7f\\\\]|%(?:[01][0-9a-f]|7f|2f|5c)|//#i', $path ) ) {
+			return false;
+		}
+
+		return 1 !== preg_match( '#(?:^|/)\.{1,2}(?:/|$)#', (string) preg_replace( '/%2e/i', '.', $path ) );
+	}
+
+	/**
+	 * Whether a URL path belongs to the site: on a site in a subdirectory, the
+	 * rest of the host is not WordPress's to serve.
+	 *
+	 * @param string $path URL path.
+	 *
+	 * @return bool
+	 */
+	private function is_under_home( string $path ): bool {
+		$home = $this->home_path();
+
+		return untrailingslashit( $home ) === $path || 0 === strpos( $path, $home );
+	}
+
+	/**
+	 * The site's home path, with a trailing slash.
+	 *
+	 * @return string
+	 */
+	private function home_path(): string {
+		return trailingslashit( (string) wp_parse_url( home_url( '/' ), PHP_URL_PATH ) );
+	}
+
+	/**
+	 * Whether a path with no post behind it is a public view WordPress serves:
+	 * home, a public archive of something that exists, or search. Decided
+	 * from the rewrite rules alone, with no request.
+	 *
+	 * @param string $path URL path, already checked by validate_same_origin().
+	 *
+	 * @return bool
+	 */
+	private function is_loop_view( string $path ): bool {
+		$query_vars = $this->rewrite_query_vars( $path );
+		$allowed    = null !== $query_vars && $this->is_archive_query( $query_vars );
+
+		/**
+		 * Filters whether a URL with no post behind it gets page context.
+		 *
+		 * Page context fetches the page from the server, so only views
+		 * WordPress serves publicly are allowed: home, public archives and
+		 * search. Allow a virtual page here (one a plugin serves at its own
+		 * path), or refuse a view. Only same-origin paths under the home
+		 * path, with no dot segments or encoded slashes, reach this filter.
+		 *
+		 * @since 2.1.0
+		 *
+		 * @param bool                  $allowed    Whether the path is a public view.
+		 * @param string                $path       The URL path.
+		 * @param array<string, string> $query_vars Query vars of the rewrite rule the path matched; empty when none matched.
+		 */
+		return (bool) apply_filters( 'hyve_page_context_is_public_view', $allowed, $path, null === $query_vars ? [] : $query_vars );
+	}
+
+	/**
+	 * The post a URL resolves to, or 0.
+	 *
+	 * The core lookup matches the raw path only, while WordPress also tries
+	 * it decoded, which a localized rewrite base needs. Only non-ASCII
+	 * escapes are decoded: an escaped "?" would change what the URL means.
+	 *
+	 * @param string $url Same-origin URL.
+	 *
+	 * @return int
+	 */
+	private function post_id( string $url ): int {
+		$post_id = $this->url_to_postid( $url );
+		$decoded = $this->decode_non_ascii( $url );
+
+		return ! $post_id && $decoded !== $url ? $this->url_to_postid( $decoded ) : $post_id;
+	}
+
+	/**
+	 * The core post lookup, or its cached VIP variant when available.
+	 *
+	 * @param string $url URL.
+	 *
+	 * @return int
+	 */
+	private function url_to_postid( string $url ): int {
+		return (int) ( function_exists( 'wpcom_vip_url_to_postid' )
+			? wpcom_vip_url_to_postid( $url )
+			: url_to_postid( $url ) ); // phpcs:ignore WordPressVIPMinimum.Functions.RestrictedFunctions.url_to_postid_url_to_postid -- Cached VIP variant used when available.
+	}
+
+	/**
+	 * Whether a path is the home page: the home path, or index.php under it.
+	 *
+	 * @param string $path URL path under the home path.
+	 *
+	 * @return bool
+	 */
+	private function is_home_path( string $path ): bool {
+		global $wp_rewrite;
+
+		$request = $this->relative_request( $path );
+
+		return '' === $request || $wp_rewrite->index === $request;
+	}
+
+	/**
+	 * A path relative to the home path, without surrounding slashes.
+	 *
+	 * @param string $path URL path under the home path.
+	 *
+	 * @return string
+	 */
+	private function relative_request( string $path ): string {
+		return trim( (string) substr( trailingslashit( $path ), strlen( $this->home_path() ) ), '/' );
+	}
+
+	/**
+	 * Decode the percent escapes of non-ASCII bytes, which stand for the same
+	 * text decoded; ASCII escapes keep their meaning only as sent.
+	 *
+	 * @param string $url URL or path.
+	 *
+	 * @return string
+	 */
+	private function decode_non_ascii( string $url ): string {
+		return (string) preg_replace_callback(
+			'/(?:%[89a-f][0-9a-f])+/i',
+			function ( array $escape ): string {
+				return rawurldecode( $escape[0] );
+			},
+			$url
+		);
+	}
+
+	/**
+	 * Whether the path of a URL that resolves to a post is the post's own
+	 * view: its rule carries only core query vars a post view uses, taxonomy
+	 * vars (a language, a category in the permalink) or post type vars. Not
+	 * an endpoint after it (an embed, a feed, a plugin's own var such as an
+	 * account section), nor a path no rule matches.
+	 *
+	 * @param string $path URL path, already checked by validate_same_origin().
+	 *
+	 * @return bool
+	 */
+	private function is_post_view( string $path ): bool {
+		$query_vars = $this->rewrite_query_vars( $path );
+
+		if ( null === $query_vars ) {
+			return false;
+		}
+
+		// Core's own list: plugins add their endpoint vars to the global one.
+		$excluded = [ 'embed', 'feed', 'tb', 'withcomments', 'withoutcomments', 'preview', 'robots', 'favicon', 'error' ];
+		$core     = ( new \WP() )->public_query_vars;
+
+		foreach ( array_keys( $query_vars ) as $key ) {
+			// Excluded even when a taxonomy or post type reuses the name.
+			if ( in_array( $key, $excluded, true ) ) {
+				return false;
+			}
+
+			if ( ! in_array( $key, $core, true ) && [] === get_taxonomies( [ 'query_var' => $key ] ) && [] === get_post_types( [ 'query_var' => $key ] ) ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * The query vars of the first rewrite rule a path matches, as
+	 * url_to_postid() matches them, without running the request itself:
+	 * `parse_request` hooks run plugin endpoints. Each rule is tried on the
+	 * raw path, then decoded, as WordPress does. A verbose page rule whose
+	 * page is missing is not skipped as WordPress does: every archive rule
+	 * comes before it, so only singular rules could match after it.
+	 *
+	 * @param string $path URL path under the home path.
+	 *
+	 * @return array<string, string>|null Empty for the home page; null when no rule matches or a var is not a string.
+	 */
+	private function rewrite_query_vars( string $path ): ?array {
+		global $wp_rewrite;
+
+		if ( $this->is_home_path( $path ) ) {
+			return [];
+		}
+
+		$request = $this->relative_request( $path );
+
+		$rules = $wp_rewrite->wp_rewrite_rules();
+
+		// Plain permalinks: views live in the query string, which is dropped.
+		if ( empty( $rules ) ) {
+			return null;
+		}
+
+		// PATHINFO requests reach WordPress whatever the permalink setting.
+		if ( ! $wp_rewrite->using_index_permalinks() && 0 === strpos( $request, $wp_rewrite->index . '/' ) ) {
+			$request = substr( $request, strlen( $wp_rewrite->index ) + 1 );
+		}
+
+		$decoded = urldecode( $request );
+
+		foreach ( (array) $rules as $match => $query ) {
+			if ( 1 !== preg_match( "#^$match#", $request, $matches ) && 1 !== preg_match( "#^$match#", $decoded, $matches ) ) {
+				continue;
+			}
+
+			parse_str( \WP_MatchesMapRegex::apply( (string) preg_replace( '!^.+\?!', '', $query ), $matches ), $query_vars );
+
+			$vars = [];
+
+			// Empty vars stay: an endpoint var with no value still names the endpoint.
+			foreach ( $query_vars as $key => $value ) {
+				if ( ! is_string( $value ) ) {
+					return null;
+				}
+
+				$vars[ (string) $key ] = $value;
+			}
+
+			return $vars;
+		}
+
+		return null;
+	}
+
+	/**
+	 * Whether matched query vars describe a public loop view: home and its
+	 * pages, an existing public term, author or post type archive, a date
+	 * archive, or search. Singular, feed, embed and endpoint vars are not.
+	 *
+	 * @param array<string, string> $query_vars Matched query vars.
+	 *
+	 * @return bool
+	 */
+	private function is_archive_query( array $query_vars ): bool {
+		// WordPress answers an impossible date with a 404.
+		$date = array_intersect_key( $query_vars, array_flip( [ 'year', 'monthnum', 'day' ] ) );
+
+		if ( [] !== $date && ! checkdate( (int) ( $date['monthnum'] ?? 1 ), (int) ( $date['day'] ?? 1 ), (int) ( $date['year'] ?? 2000 ) ) ) {
+			return false;
+		}
+
+		if ( isset( $query_vars['taxonomy'] ) ) {
+			$taxonomy = get_taxonomy( $query_vars['taxonomy'] );
+
+			if ( ! $taxonomy instanceof \WP_Taxonomy || ! is_taxonomy_viewable( $taxonomy ) || ! isset( $query_vars['term'] ) || ! $this->term_exists( $taxonomy, $query_vars['term'] ) ) {
+				return false;
+			}
+
+			unset( $query_vars['taxonomy'], $query_vars['term'] );
+		}
+
+		foreach ( $query_vars as $key => $value ) {
+			if ( ! $this->is_archive_var( $key, $value ) ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Whether one matched query var belongs to a public loop view.
+	 *
+	 * @param string $key   Query var.
+	 * @param string $value Its value.
+	 *
+	 * @return bool
+	 */
+	private function is_archive_var( string $key, string $value ): bool {
+		switch ( $key ) {
+			case 'paged':
+			case 'year':
+			case 'monthnum':
+			case 'day':
+			case 's':
+				return true;
+			case 'author_name':
+				return false !== get_user_by( 'slug', $value );
+			case 'post_type':
+				$type = get_post_type_object( $value );
+
+				return $type instanceof \WP_Post_Type && is_post_type_viewable( $type ) && ! empty( $type->has_archive );
+		}
+
+		// A taxonomy's own query var (category_name, tag, custom ones).
+		foreach ( get_taxonomies( [ 'query_var' => $key ], 'objects' ) as $taxonomy ) {
+			return is_taxonomy_viewable( $taxonomy ) && $this->term_exists( $taxonomy, $value );
+		}
+
+		return false;
+	}
+
+	/**
+	 * Whether a term is behind a URL slug; hierarchical rewrites carry the
+	 * parent path, of which WordPress queries the last part.
+	 *
+	 * @param \WP_Taxonomy $taxonomy Taxonomy.
+	 * @param string       $slug     Slug from the URL.
+	 *
+	 * @return bool
+	 */
+	private function term_exists( \WP_Taxonomy $taxonomy, string $slug ): bool {
+		if ( is_array( $taxonomy->rewrite ) && ! empty( $taxonomy->rewrite['hierarchical'] ) ) {
+			$slug = wp_basename( $slug );
+		}
+
+		return false !== get_term_by( 'slug', $slug, $taxonomy->name );
 	}
 
 	/**
@@ -288,15 +691,8 @@ class Page_Context {
 	 * @return string
 	 */
 	private function whole_url( string $url ): string {
-		// Non-ASCII escapes cost several tokens a character and read the same decoded;
-		// ASCII escapes keep their meaning only as sent, and bad bytes stay out of the prompt.
-		$readable = (string) preg_replace_callback(
-			'/(?:%[89a-f][0-9a-f])+/i',
-			function ( array $escape ): string {
-				return rawurldecode( $escape[0] );
-			},
-			$url
-		);
+		// Non-ASCII escapes cost several tokens a character; bad bytes stay out of the prompt.
+		$readable = $this->decode_non_ascii( $url );
 		// Checked directly: wp_check_invalid_utf8() passes bytes through on a non-UTF-8 site.
 		$url = 1 === preg_match( '//u', $readable ) ? $readable : $url;
 
