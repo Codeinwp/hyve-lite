@@ -537,7 +537,8 @@ class Qdrant_API {
 			return true;
 		}
 
-		if ( DB_Table::instance()->get_unmigrated_count() < 1 ) {
+		// A failed count is pending: Qdrant may be partway through an upload.
+		if ( 0 === DB_Table::instance()->get_unmigrated_count() ) {
 			return false;
 		}
 
@@ -1179,11 +1180,11 @@ class Qdrant_API {
 	private static function start_migration() {
 		$total = DB_Table::instance()->get_unmigrated_count();
 
-		if ( $total > 0 ) {
+		if ( 0 !== $total ) {
 			update_option(
 				'hyve_qdrant_migration',
 				[
-					'total'       => $total,
+					'total'       => (int) $total,
 					'current'     => 0,
 					'in_progress' => true,
 				]
@@ -1610,7 +1611,7 @@ class Qdrant_API {
 		// Rows stay unmigrated if a reconnect or move reset the connection meanwhile.
 		$db_table->mark_uploaded( $uploaded, $connection, $this->client_target() );
 
-		if ( $db_table->get_unmigrated_count() > 0 ) {
+		if ( 0 !== $db_table->get_unmigrated_count() ) {
 			self::schedule_migration( 10 );
 			return;
 		}
@@ -1727,11 +1728,13 @@ class Qdrant_API {
 		// cron may never have advanced.
 		$remaining = DB_Table::instance()->get_unmigrated_count();
 
-		if ( $remaining > 0 ) {
+		if ( 0 !== $remaining ) {
 			self::rearm_migration();
 		}
 
-		$due = self::reconcile_due();
+		// A failed count is shown as unfinished, like a pending reset.
+		$due       = self::reconcile_due() || false === $remaining;
+		$remaining = (int) $remaining;
 
 		// An unfinished reset or URL change uploads every row again.
 		if ( $due ) {
@@ -1781,7 +1784,8 @@ class Qdrant_API {
 	 * @return string
 	 */
 	public static function point_id( $key ) {
-		return self::format_uuid( md5( get_site_url() . '|' . $key, true ) );
+		// The site key, not get_site_url(): its scheme follows the request.
+		return self::format_uuid( md5( self::site_key() . '|' . $key, true ) );
 	}
 
 	/**

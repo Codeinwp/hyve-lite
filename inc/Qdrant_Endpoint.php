@@ -68,27 +68,26 @@ class Qdrant_Endpoint {
 	 */
 	public static function normalize( $endpoint ) {
 		$endpoint = trim( (string) $endpoint );
-		$error    = new \WP_Error( 'qdrant_endpoint_invalid', __( 'Enter the Qdrant endpoint as a URL with only a scheme, host and optional port, for example https://your-cluster.qdrant.io:6333.', 'hyve-lite' ) );
 
 		// A query or fragment would push the appended port out of the authority.
 		if ( '' === $endpoint || preg_match( '/[\s?#@\\\\]/', $endpoint ) ) {
-			return $error;
+			return self::invalid();
 		}
 
 		$parts = wp_parse_url( $endpoint );
 
 		if ( ! is_array( $parts ) || empty( $parts['scheme'] ) || empty( $parts['host'] ) || ! in_array( strtolower( $parts['scheme'] ), [ 'http', 'https' ], true ) ) {
-			return $error;
+			return self::invalid();
 		}
 
 		if ( ( isset( $parts['path'] ) && '/' !== $parts['path'] ) || isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
-			return $error;
+			return self::invalid();
 		}
 
 		$host = strtolower( $parts['host'] );
 
 		if ( ! preg_match( '/^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*$/', $host ) && ! ( preg_match( '/^\[([0-9a-f:.]+)\]$/', $host, $literal ) && filter_var( $literal[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ) ) {
-			return $error;
+			return self::invalid();
 		}
 
 		$normalized = strtolower( $parts['scheme'] ) . '://' . $host;
@@ -99,6 +98,17 @@ class Qdrant_Endpoint {
 		}
 
 		return $normalized;
+	}
+
+	/**
+	 * The error for an endpoint that is not a scheme, host and port. Built
+	 * only on failure: the client parses the endpoint on plugins_loaded,
+	 * before translations may load.
+	 *
+	 * @return \WP_Error
+	 */
+	private static function invalid() {
+		return new \WP_Error( 'qdrant_endpoint_invalid', __( 'Enter the Qdrant endpoint as a URL with only a scheme, host and optional port, for example https://your-cluster.qdrant.io:6333.', 'hyve-lite' ) );
 	}
 
 	/**

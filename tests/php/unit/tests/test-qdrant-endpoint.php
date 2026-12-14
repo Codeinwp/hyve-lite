@@ -202,6 +202,28 @@ class QdrantEndpointTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Parsing a valid endpoint translates nothing: the client parses it on
+	 * plugins_loaded, before translations may load.
+	 */
+	public function test_valid_endpoint_translates_nothing() {
+		$calls = 0;
+		$count = function ( $translation ) use ( &$calls ) {
+			++$calls;
+			return $translation;
+		};
+		add_filter( 'gettext_hyve-lite', $count );
+
+		try {
+			Qdrant_Endpoint::config_parts( 'https://cluster.qdrant.io:6333' );
+			Qdrant_Endpoint::config_parts( 'https://cluster.qdrant.io' );
+		} finally {
+			remove_filter( 'gettext_hyve-lite', $count );
+		}
+
+		$this->assertSame( 0, $calls );
+	}
+
+	/**
 	 * Anything beyond scheme, host and port is refused.
 	 *
 	 * @dataProvider refused_endpoints

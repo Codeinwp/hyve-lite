@@ -1248,6 +1248,51 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A failed count of rows still to upload is pending: chat answers from
+	 * local vectors and the status shows unfinished work.
+	 */
+	public function test_failed_pending_count_keeps_chat_local() {
+		$this->seed( 5, 'Ours.', 'WordPress' );
+		update_option( Qdrant_API::CHECKED_AT, time() );
+		$fail = function ( $query ) {
+			return false !== strpos( $query, "embeddings NOT IN ('', '[]', 'null')" ) && 0 === strpos( ltrim( $query ), 'SELECT COUNT' ) ? 'SELECT broken FROM' : $query;
+		};
+		add_filter( 'query', $fail );
+
+		try {
+			$pending = Qdrant_API::has_pending_migration();
+			$status  = Qdrant_API::migration_status();
+		} finally {
+			remove_filter( 'query', $fail );
+		}
+
+		$this->assertTrue( $pending );
+		$this->assertTrue( $status['in_progress'] );
+	}
+
+	/**
+	 * A point keeps its id whatever the request's scheme, so a retry over
+	 * the other scheme replaces it.
+	 */
+	public function test_point_id_does_not_depend_on_the_request_scheme() {
+		$scheme = function ( $url ) {
+			return set_url_scheme( $url, 'http' );
+		};
+		add_filter( 'site_url', $scheme );
+		$http = Qdrant_API::point_id( 'row-5' );
+		remove_filter( 'site_url', $scheme );
+
+		$scheme = function ( $url ) {
+			return set_url_scheme( $url, 'https' );
+		};
+		add_filter( 'site_url', $scheme );
+		$https = Qdrant_API::point_id( 'row-5' );
+		remove_filter( 'site_url', $scheme );
+
+		$this->assertSame( $http, $https );
+	}
+
+	/**
 	 * An error stored by an earlier version, raw reply included, is shown
 	 * as fixed text in the migration status.
 	 */

@@ -487,12 +487,14 @@ class DB_Table {
 	 *
 	 * @since 2.0.5
 	 *
-	 * @return int
+	 * @return int|false False when the count failed.
 	 */
-	public function get_unmigrated_count(): int {
+	public function get_unmigrated_count() {
 		global $wpdb;
 
-		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM %i WHERE storage = %s AND post_status = %s AND embeddings NOT IN ('', '[]', 'null')", $this->table_name, 'WordPress', 'processed' ) );
+		$count = $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM %i WHERE storage = %s AND post_status = %s AND embeddings NOT IN ('', '[]', 'null')", $this->table_name, 'WordPress', 'processed' ) );
+
+		return null === $count ? false : (int) $count;
 	}
 
 	/**
