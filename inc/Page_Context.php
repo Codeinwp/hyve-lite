@@ -166,6 +166,13 @@ class Page_Context {
 			return null;
 		}
 
+		// url_to_postid() reads such an id anywhere in the URL, the path
+		// included (/x/&p=4). Slugs never carry "&" or "=", so a path that
+		// does names no post.
+		if ( $post_id && 1 === preg_match( '#[?&](?:p|page_id|attachment_id)=\d#', $validated['path'] ) ) {
+			return null;
+		}
+
 		if ( $post_id ) {
 			$post = get_post( $post_id );
 

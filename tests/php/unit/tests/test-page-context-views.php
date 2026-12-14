@@ -637,6 +637,17 @@ class Test_Page_Context_Views extends WP_UnitTestCase {
 
 		// A query string on the post's own path still resolves; another post's id does not.
 		$this->use_permalinks( '/%postname%/' );
+
+		// url_to_postid() also reads a post id written into the path itself.
+		foreach ( [ '/server-status&p=', '/server-status/&page_id=', '/server-status/&attachment_id=' ] as $path ) {
+			foreach ( [ '', '?x=1' ] as $query ) {
+				$url = $this->url( $path . $post . $query );
+
+				$this->assertNull( $this->resolve( $url ), $url );
+				$this->assertFalse( Page_Context::is_public_view( $url ), $url );
+			}
+		}
+
 		$other = self::factory()->post->create( [ 'post_status' => 'publish' ] );
 
 		$this->assertSame( $post, $this->resolve( get_permalink( $post ) . '?replytocom=1' )['id'] );
