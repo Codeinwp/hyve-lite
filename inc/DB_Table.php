@@ -2852,7 +2852,9 @@ class DB_Table {
 						'post_content' => $post->post_content,
 						'token_count'  => $post->token_count,
 						'website_url'  => get_site_url(),
-					]
+					],
+					// The migration's id, so a retry or a later upload replaces this point.
+					Qdrant_API::point_id( 'row-' . $id )
 				);
 			} catch ( \Exception $e ) {
 				$success = new \WP_Error( 'qdrant_error', $e->getMessage() );

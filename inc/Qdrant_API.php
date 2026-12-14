@@ -659,10 +659,11 @@ class Qdrant_API {
 	 * 
 	 * @param array<float>         $embeddings Embeddings.
 	 * @param array<string, mixed> $data Data.
+	 * @param string               $id   Point id; a random one when empty.
 	 * 
 	 * @return bool|\WP_Error
 	 */
-	public function add_point( $embeddings, $data ) {
+	public function add_point( $embeddings, $data, $id = '' ) {
 		$client = $this->ensure_client();
 
 		if ( is_wp_error( $client ) ) {
@@ -674,7 +675,7 @@ class Qdrant_API {
 
 			$points->addPoint(
 				new PointStruct(
-					self::random_hash(),
+					'' !== $id ? $id : self::random_hash(),
 					new VectorStruct( $embeddings, 'embeddings' ),
 					$data
 				)
@@ -1369,24 +1370,10 @@ class Qdrant_API {
 			return;
 		}
 
-		if ( $reset ) {
-			$schema = $qdrant->ensure_schema();
-			$result = is_wp_error( $schema ) ? $schema : $qdrant->reset();
-
-			if ( is_wp_error( $result ) ) {
-				update_option( self::UPGRADE_RETRY_AT, time() + self::MIGRATE_RETRY_DELAY, false );
-				return;
-			}
-
-			update_option( self::CHECKED_AT, time(), false );
-			self::start_migration();
-			return;
-		}
-
 		// Unconfirmed, or due a periodic count: every stored row needs a
 		// point under this site's URL. Fewer means the site moved, or the
-		// cluster lost them, so all are uploaded again.
-		if ( '' === $stored || $stored === $current ) {
+		// cluster lost them.
+		if ( ! $reset && ( '' === $stored || $stored === $current ) ) {
 			$lacks = self::lacks_points( $qdrant );
 
 			if ( is_wp_error( $lacks ) || ( ! $lacks && ! self::store( self::SITE, $current, null ) ) ) {
@@ -1400,9 +1387,13 @@ class Qdrant_API {
 			}
 		}
 
-		// A new identity, so a batch still uploading under the old URL does
-		// not mark its rows. The URL last, so a failed write is retried.
-		if ( ! self::store( self::CONNECTION, wp_generate_uuid4() ) || false === DB_Table::instance()->update_storage( 'WordPress', 'Qdrant' ) || ! self::store( self::SITE, $current, null ) ) {
+		// Replace this site's points under its current URL with every local
+		// chunk, one point each. Points under an old URL stay: on a staging
+		// copy they are the production site's.
+		$schema = $qdrant->ensure_schema();
+		$result = is_wp_error( $schema ) ? $schema : $qdrant->reset();
+
+		if ( is_wp_error( $result ) ) {
 			update_option( self::UPGRADE_RETRY_AT, time() + self::MIGRATE_RETRY_DELAY, false );
 			return;
 		}
@@ -1420,15 +1411,21 @@ class Qdrant_API {
 	 * @return bool|\WP_Error
 	 */
 	private static function lacks_points( $qdrant ) {
-		$rows = DB_Table::instance()->get_count_by_storage( 'Qdrant' );
+		global $wpdb;
 
-		if ( $rows < 1 ) {
+		$rows = $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE storage = %s', $wpdb->prefix . 'hyve', 'Qdrant' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- A failed count must not read as none.
+
+		if ( null === $rows ) {
+			return new \WP_Error( 'qdrant_state_error', __( 'Hyve could not save the Qdrant connection state. Please try again.', 'hyve-lite' ) );
+		}
+
+		if ( (int) $rows < 1 ) {
 			return false;
 		}
 
 		$count = $qdrant->count_site_points();
 
-		return is_wp_error( $count ) ? $count : $count < $rows;
+		return is_wp_error( $count ) ? $count : $count < (int) $rows;
 	}
 
 	/**

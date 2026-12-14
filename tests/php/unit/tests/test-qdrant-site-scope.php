@@ -366,7 +366,6 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 
 		$this->assertTrue( Qdrant_API::has_pending_migration() );
 		$this->assertSame( 'WordPress', $this->storage_of( $row ) );
-		$this->assertSame( [], $this->server->requests_to( 'POST', '/points/delete' ) );
 
 		$this->qdrant->migrate_data();
 
@@ -1184,7 +1183,8 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 		$this->assertTrue( Qdrant_API::has_pending_migration() );
 		$this->qdrant->migrate_data();
 
-		$this->assertSame( [ 'Newer.', 'Older.' ], array_values( array_unique( $this->contents_of( get_site_url() ) ) ) );
+		$this->assertSame( [ 'Newer.', 'Older.' ], $this->contents_of( get_site_url() ) );
+		$this->assertSame( [ 'Older.' ], $this->contents_of( 'https://old-domain.test' ) );
 	}
 
 	/**
@@ -1208,6 +1208,43 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 		$this->qdrant->migrate_data();
 
 		$this->assertSame( [ 'Ours QUOKKA.', 'Padding content.' ], $this->contents_of( get_site_url() ) );
+	}
+
+	/**
+	 * A failed local row count is a failed check, retried later, not a
+	 * passed one.
+	 */
+	public function test_failed_row_count_is_not_a_passed_check() {
+		$this->seed( 5, 'Ours.' );
+		$fail = function ( $query ) {
+			return preg_match( '/^\s*SELECT COUNT\(\*\) FROM `?\w*hyve`? WHERE storage/i', $query ) ? 'SELECT broken FROM' : $query;
+		};
+		add_filter( 'query', $fail );
+
+		try {
+			Qdrant_API::has_pending_migration();
+		} finally {
+			remove_filter( 'query', $fail );
+		}
+
+		$this->assertFalse( get_option( Qdrant_API::CHECKED_AT ) );
+		$this->assertGreaterThan( time(), (int) get_option( Qdrant_API::UPGRADE_RETRY_AT ) );
+	}
+
+	/**
+	 * Direct indexing writes the migration's point id, so a retried upload
+	 * replaces its point instead of adding a second one.
+	 */
+	public function test_direct_indexing_uses_the_rows_point_id() {
+		$row = $this->seed( 5, 'Ours.', 'WordPress' );
+		$this->table->update( $row, [ 'post_status' => 'pending' ] );
+		$this->fake_embeddings();
+
+		$this->assertTrue( $this->table->process_post( $row ) );
+		$this->table->update( $row, [ 'post_status' => 'pending' ] );
+		$this->assertTrue( $this->table->process_post( $row ) );
+
+		$this->assertSame( [ 'Ours.' ], $this->contents_of( get_site_url() ) );
 	}
 
 	/**
