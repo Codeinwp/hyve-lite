@@ -4141,10 +4141,11 @@ class API extends BaseAPI {
 	 * @return array<string, mixed>|null The reply, or null when this request answers the turn.
 	 */
 	private function stream_fallback( $token, $request ) {
-		if ( null !== self::claim_transient( self::STREAM_TURN_PREFIX . $token ) ) {
-			// This request answers the turn, so a stream that has not started never runs.
-			delete_transient( 'hyve_stream_job_' . $token );
+		// Removed before the claim, so a stream that has not started never runs
+		// once this request may answer the turn.
+		delete_transient( 'hyve_stream_job_' . $token );
 
+		if ( null !== self::claim_transient( self::STREAM_TURN_PREFIX . $token ) ) {
 			return null;
 		}
 

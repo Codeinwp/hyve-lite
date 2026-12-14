@@ -317,8 +317,20 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 
 		$this->assertNotFalse( get_transient( 'hyve_stream_job_' . $token ) );
 
+		// The job is already gone when the turn is claimed, so no stream can
+		// take it in between.
+		$job_at_claim = 'unclaimed';
+
+		add_action(
+			'delete_transient_hyve_stream_turn_' . $token,
+			function () use ( $token, &$job_at_claim ) {
+				$job_at_claim = get_transient( 'hyve_stream_job_' . $token );
+			}
+		);
+
 		$this->fall_back( $token );
 
+		$this->assertFalse( $job_at_claim );
 		$this->assertFalse( get_transient( 'hyve_stream_job_' . $token ) );
 	}
 
