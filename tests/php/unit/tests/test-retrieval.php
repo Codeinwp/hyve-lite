@@ -462,6 +462,22 @@ class RetrievalTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * The rewrite's token limit stops at a fixed ceiling, however long the
+	 * follow-up: past it the rewrite stops on length and the message is
+	 * searched as sent.
+	 */
+	public function test_rewrite_token_limit_has_a_ceiling() {
+		$message   = str_repeat( '&amp; ', 4000 ) . 'Is it covered?';
+		$requests  = &$this->intercept_rewrite( 'Is the Zorblax7 compressor covered by the warranty?' );
+		$record_id = $this->seed_pickleball_thread();
+
+		$this->build_query( $message, $record_id );
+
+		$this->assertSame( \ThemeIsle\HyveLite\OpenAI::REWRITE_TOKEN_CEILING, $requests[0]['max_completion_tokens'] );
+		$this->assertSame( \ThemeIsle\HyveLite\OpenAI::REWRITE_MAX_TOKENS + API::MAX_MESSAGE_LENGTH, \ThemeIsle\HyveLite\OpenAI::REWRITE_TOKEN_CEILING );
+	}
+
+	/**
 	 * A message past the long-message character threshold keeps its own
 	 * wording ahead of the rewrite, even without spaces, and the threshold
 	 * is exclusive: 300 characters is short, 301 is long.

@@ -281,6 +281,16 @@ class OpenAI {
 	public const REWRITE_MAX_TOKENS = 400;
 
 	/**
+	 * Token limit ceiling for a rewrite: room for a message at the default
+	 * length cap. A longer message stops on length and is searched as sent.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var int
+	 */
+	public const REWRITE_TOKEN_CEILING = 4400;
+
+	/**
 	 * The shape of a chat run id: an OpenAI Response id, or a Connect run token.
 	 * A JSON Schema pattern, so the chat route can use it too.
 	 *
@@ -736,8 +746,9 @@ PROMPT;
 		$model = (string) apply_filters( 'hyve_retrieval_rewrite_model', self::REWRITE_MODEL );
 
 		// A long message comes back at its own length plus the resolved
-		// subject; one token per character covers it in any script.
-		$max_tokens = self::REWRITE_MAX_TOKENS + mb_strlen( trim( $message ) );
+		// subject; one token per character covers it in any script, up to
+		// the ceiling.
+		$max_tokens = min( self::REWRITE_MAX_TOKENS + mb_strlen( trim( $message ) ), self::REWRITE_TOKEN_CEILING );
 		$response   = $this->request_rewrite( $model, $input, $max_tokens );
 
 		// A project or key can be barred from the rewrite model while the chat

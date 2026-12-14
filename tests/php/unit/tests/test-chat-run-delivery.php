@@ -292,6 +292,23 @@ class Test_Chat_Run_Delivery extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A conversation deleted while its run was pending is treated as no
+	 * record: the reply is still delivered, and nothing is written to it.
+	 */
+	public function test_run_whose_conversation_was_deleted_is_still_delivered() {
+		$sent = $this->send();
+
+		wp_delete_post( (int) $sent['record_id'], true );
+
+		$reply = $this->poll( $sent );
+
+		$this->assertSame( 'completed', $reply['status'] );
+		$this->assertSame( 'Refunds take 14 days.', $reply['message'] );
+		$this->assertEmpty( $reply['record_id'] ?? null );
+		$this->assertSame( '', get_post_meta( (int) $sent['record_id'], '_hyve_thread_data', true ) );
+	}
+
+	/**
 	 * A run holding a tool call runs the tool handler and the continuation
 	 * request once, however often it is polled.
 	 */

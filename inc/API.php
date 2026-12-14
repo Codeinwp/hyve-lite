@@ -3998,9 +3998,12 @@ class API extends BaseAPI {
 			return null;
 		}
 
+		// Checked again: the conversation may have been deleted while the run was pending.
+		$record_id = Threads::resolve_record( isset( $run['record_id'] ) ? $run['record_id'] : 0, $run['thread_id'] );
+
 		return [
 			'thread_id' => (string) $run['thread_id'],
-			'record_id' => ! empty( $run['record_id'] ) ? (int) $run['record_id'] : null,
+			'record_id' => $record_id ? $record_id : null,
 			'message'   => isset( $run['message'] ) ? (string) $run['message'] : '',
 			'is_test'   => ! empty( $run['is_test'] ),
 		];

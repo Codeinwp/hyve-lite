@@ -12,6 +12,15 @@ namespace ThemeIsle\HyveLite;
  */
 class Threads {
 
+	/**
+	 * Longest thread title, in characters. The whole message stays in the transcript.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var int
+	 */
+	public const TITLE_MAX_CHARS = 200;
+
 	public const CHART_DATA_TRANSIENT = 'hyve_charts_data';
 
 	public const MESSAGES_COUNT_TRANSIENT = 'hyve_messages_count';
@@ -228,6 +237,11 @@ class Threads {
 	 * @return int
 	 */
 	public static function create_thread( $title, $data ) {
+		// A whole long message would not fit the title column, and the insert would fail.
+		if ( mb_strlen( $title ) > self::TITLE_MAX_CHARS ) {
+			$title = wp_html_excerpt( $title, self::TITLE_MAX_CHARS, '…' );
+		}
+
 		$post_id = wp_insert_post(
 			[
 				'post_title'   => $title,
