@@ -160,12 +160,10 @@ class Page_Context {
 
 		$post_id = $this->post_id( $validated['with_query'] );
 
-		// url_to_postid() matches the raw path only, while WordPress also tries
-		// it decoded, which a localized rewrite base needs. Only non-ASCII
-		// escapes are decoded: an escaped "?" would change what the URL means.
-		if ( ! $post_id ) {
-			$decoded = $this->decode_non_ascii( $validated['with_query'] );
-			$post_id = $decoded !== $validated['with_query'] ? $this->post_id( $decoded ) : 0;
+		// A post id in the query string (?p=, ?page_id=) vouches only for the
+		// home path; elsewhere the path alone must name the same post.
+		if ( $post_id && $validated['clean'] !== $validated['with_query'] && ! $this->is_home_path( $validated['path'] ) && $this->post_id( $validated['clean'] ) !== $post_id ) {
+			return null;
 		}
 
 		if ( $post_id ) {
@@ -347,14 +345,58 @@ class Page_Context {
 	/**
 	 * The post a URL resolves to, or 0.
 	 *
+	 * The core lookup matches the raw path only, while WordPress also tries
+	 * it decoded, which a localized rewrite base needs. Only non-ASCII
+	 * escapes are decoded: an escaped "?" would change what the URL means.
+	 *
 	 * @param string $url Same-origin URL.
 	 *
 	 * @return int
 	 */
 	private function post_id( string $url ): int {
+		$post_id = $this->url_to_postid( $url );
+		$decoded = $this->decode_non_ascii( $url );
+
+		return ! $post_id && $decoded !== $url ? $this->url_to_postid( $decoded ) : $post_id;
+	}
+
+	/**
+	 * The core post lookup, or its cached VIP variant when available.
+	 *
+	 * @param string $url URL.
+	 *
+	 * @return int
+	 */
+	private function url_to_postid( string $url ): int {
 		return (int) ( function_exists( 'wpcom_vip_url_to_postid' )
 			? wpcom_vip_url_to_postid( $url )
 			: url_to_postid( $url ) ); // phpcs:ignore WordPressVIPMinimum.Functions.RestrictedFunctions.url_to_postid_url_to_postid -- Cached VIP variant used when available.
+	}
+
+	/**
+	 * Whether a path is the home page: the home path, or index.php under it.
+	 *
+	 * @param string $path URL path under the home path.
+	 *
+	 * @return bool
+	 */
+	private function is_home_path( string $path ): bool {
+		global $wp_rewrite;
+
+		$request = $this->relative_request( $path );
+
+		return '' === $request || $wp_rewrite->index === $request;
+	}
+
+	/**
+	 * A path relative to the home path, without surrounding slashes.
+	 *
+	 * @param string $path URL path under the home path.
+	 *
+	 * @return string
+	 */
+	private function relative_request( string $path ): string {
+		return trim( (string) substr( trailingslashit( $path ), strlen( $this->home_path() ) ), '/' );
 	}
 
 	/**
@@ -380,7 +422,7 @@ class Page_Context {
 	 * view: its rule carries only core query vars a post view uses, taxonomy
 	 * vars (a language, a category in the permalink) or post type vars. Not
 	 * an endpoint after it (an embed, a feed, a plugin's own var such as an
-	 * account section), nor some other path carrying `?p=`.
+	 * account section), nor a path no rule matches.
 	 *
 	 * @param string $path URL path, already checked by validate_same_origin().
 	 *
@@ -426,11 +468,11 @@ class Page_Context {
 	private function rewrite_query_vars( string $path ): ?array {
 		global $wp_rewrite;
 
-		$request = trim( (string) substr( trailingslashit( $path ), strlen( $this->home_path() ) ), '/' );
-
-		if ( '' === $request || $wp_rewrite->index === $request ) {
+		if ( $this->is_home_path( $path ) ) {
 			return [];
 		}
+
+		$request = $this->relative_request( $path );
 
 		$rules = $wp_rewrite->wp_rewrite_rules();
 

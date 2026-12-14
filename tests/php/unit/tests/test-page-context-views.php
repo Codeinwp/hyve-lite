@@ -627,12 +627,20 @@ class Test_Page_Context_Views extends WP_UnitTestCase {
 		$this->assertFalse( Page_Context::is_public_view( $this->url( '/wp-json/?p=' . $post ) ) );
 		$this->assertTrue( Page_Context::is_public_view( $this->url( '/?p=' . $post ) ) );
 
-		foreach ( [ '/index.php/%postname%/', '' ] as $structure ) {
+		foreach ( [ '/%postname%/', '/index.php/%postname%/', '' ] as $structure ) {
 			$this->use_permalinks( $structure );
 
 			$this->assertFalse( Page_Context::is_public_view( $this->url( '/server-status?p=' . $post ) ), $structure );
 			$this->assertTrue( Page_Context::is_public_view( $this->url( '/?p=' . $post ) ), $structure );
+			$this->assertTrue( Page_Context::is_public_view( $this->url( '/index.php?p=' . $post ) ), $structure );
 		}
+
+		// A query string on the post's own path still resolves; another post's id does not.
+		$this->use_permalinks( '/%postname%/' );
+		$other = self::factory()->post->create( [ 'post_status' => 'publish' ] );
+
+		$this->assertSame( $post, $this->resolve( get_permalink( $post ) . '?replytocom=1' )['id'] );
+		$this->assertFalse( Page_Context::is_public_view( get_permalink( $post ) . '?p=' . $other ) );
 	}
 
 	/**
