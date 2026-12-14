@@ -61,6 +61,9 @@ class Main {
 		add_action( 'save_post', [ $this, 'update_meta' ], 10, 3 );
 		add_action( 'before_delete_post', [ $this, 'delete_post' ] );
 		add_action( 'transition_post_status', [ $this, 'update_status' ], 10, 3 );
+		// Attachments get no status transition; trash and untrash still fire these.
+		add_action( 'trashed_post', [ $this, 'update_attachment_status' ] );
+		add_action( 'untrashed_post', [ $this, 'update_attachment_status' ] );
 		add_action( DB_Table::WITHDRAW_HOOK, [ $this->table, 'withdraw_unpublished_sources' ] );
 		add_action( DB_Table::CONNECT_WIPE_HOOK, [ $this->table, 'connect_run_wipe' ] );
 		add_action( DB_Table::CONNECT_SYNC_HOOK, [ $this->table, 'connect_run_sync' ] );
@@ -1199,12 +1202,34 @@ class Main {
 	 * @return void
 	 */
 	public function update_status( $new_status, $old_status, $post ) {
-		if ( ! DB_Table::tracks_status( $post->post_type ) ) {
-			return;
+		if ( DB_Table::tracks_status( $post->post_type ) ) {
+			$this->sync_source_status( $post->ID );
 		}
+	}
 
-		$added     = get_post_meta( $post->ID, '_hyve_added', true );
-		$withdrawn = get_post_meta( $post->ID, '_hyve_withdrawn', true );
+	/**
+	 * Withdraw or restore an attachment moved to or out of the trash.
+	 *
+	 * @param int $post_id Post ID.
+	 *
+	 * @return void
+	 */
+	public function update_attachment_status( $post_id ) {
+		if ( 'attachment' === get_post_type( $post_id ) ) {
+			$this->sync_source_status( (int) $post_id );
+		}
+	}
+
+	/**
+	 * Withdraw or restore a source to match its stored status.
+	 *
+	 * @param int $post_id Post ID.
+	 *
+	 * @return void
+	 */
+	private function sync_source_status( $post_id ) {
+		$added     = get_post_meta( $post_id, '_hyve_added', true );
+		$withdrawn = get_post_meta( $post_id, '_hyve_withdrawn', true );
 
 		if ( ! $added && ! $withdrawn ) {
 			return;
@@ -1212,19 +1237,19 @@ class Main {
 
 		// Follow the stored status, not the event's: the hooks of two quick
 		// changes in separate requests can run out of order.
-		if ( DB_Table::source_is_public( $post->ID ) ) {
+		if ( DB_Table::source_is_public( $post_id ) ) {
 			if ( $withdrawn ) {
-				$this->table->restore_source( $post->ID );
+				$this->table->restore_source( $post_id );
 			}
 			return;
 		}
 
 		if ( $added ) {
-			$this->table->withdraw_sources( [ $post->ID ] );
+			$this->table->withdraw_sources( [ $post_id ] );
 
 			// Published again meanwhile: its hook ran before the marker existed.
-			if ( DB_Table::source_is_public( $post->ID ) ) {
-				$this->table->restore_source( $post->ID );
+			if ( DB_Table::source_is_public( $post_id ) ) {
+				$this->table->restore_source( $post_id );
 			}
 		}
 	}

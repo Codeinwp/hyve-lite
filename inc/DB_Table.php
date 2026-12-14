@@ -134,12 +134,12 @@ class DB_Table {
 	const INDEXABLE_STATUSES = [ 'publish', 'private' ];
 
 	/**
-	 * Stored statuses of the sources Hyve Connect hosts: attachments are
-	 * stored as `inherit` and don't follow a status of their own.
+	 * Stored statuses of indexed sources: attachments are stored as `inherit`
+	 * (or `trash`, with MEDIA_TRASH) rather than following their parent.
 	 *
 	 * @var array<int, string>
 	 */
-	const CONNECT_SOURCE_STATUSES = [ 'publish', 'private', 'inherit' ];
+	const SOURCE_STATUSES = [ 'publish', 'private', 'inherit' ];
 
 	/**
 	 * Cron hook that continues withdrawing unpublished sources.
@@ -1389,7 +1389,7 @@ class DB_Table {
 		// Unpublished while the upload ran: delete the late copy.
 		if ( ! $created_here && ! self::source_is_public( (int) $post_id ) ) {
 			$this->connect_delete_source( [ (int) $post_id ] );
-			$this->connect_requeue_restored( [ (int) $post_id ] );
+			$this->requeue_restored( [ (int) $post_id ] );
 
 			return new \WP_Error( 'source_not_public', __( 'Only published or private content can be added to the knowledge base.', 'hyve-lite' ) );
 		}
@@ -1580,7 +1580,7 @@ class DB_Table {
 				],
 			],
 			$limit,
-			self::CONNECT_SOURCE_STATUSES
+			self::SOURCE_STATUSES
 		);
 	}
 
@@ -1917,7 +1917,7 @@ class DB_Table {
 			// Withdrawn or removed while the upload ran: delete the late copy.
 			if ( ! $this->connect_still_added( (int) $post_id ) ) {
 				$this->connect_delete_source( [ (int) $post_id ] );
-				$this->connect_requeue_restored( [ (int) $post_id ] );
+				$this->requeue_restored( [ (int) $post_id ] );
 
 				continue;
 			}
@@ -2689,19 +2689,19 @@ class DB_Table {
 			update_option( self::CONNECT_DELETE_OPTION, $left );
 		}
 
-		$this->connect_requeue_restored( $pending );
+		$this->requeue_restored( $pending );
 		Hyve_Connect::flush_stats();
 	}
 
 	/**
-	 * Upload again the sources added back to the knowledge base while their
-	 * hosted delete was in flight: the delete removed the new copy.
+	 * Index again the sources added back to the knowledge base while their
+	 * hosted or Qdrant delete was in flight: the delete removed the new copy.
 	 *
-	 * @param array<int> $post_ids Source post IDs just deleted on the platform.
+	 * @param array<int> $post_ids Source post IDs just deleted remotely.
 	 *
 	 * @return void
 	 */
-	private function connect_requeue_restored( array $post_ids ) {
+	private function requeue_restored( array $post_ids ) {
 		foreach ( $post_ids as $post_id ) {
 			wp_cache_delete( $post_id, 'post_meta' );
 
@@ -2857,7 +2857,7 @@ class DB_Table {
 				],
 			],
 			-1,
-			self::CONNECT_SOURCE_STATUSES
+			self::SOURCE_STATUSES
 		);
 
 		$manifest = [];
@@ -2962,6 +2962,18 @@ class DB_Table {
 			if ( is_wp_error( $deleted ) ) {
 				return $deleted;
 			}
+
+			// Anything indexed now was added after the manifest was read.
+			$this->requeue_restored(
+				$this->connect_source_ids(
+					[
+						[
+							'key'     => '_hyve_added',
+							'compare' => 'EXISTS',
+						],
+					]
+				)
+			);
 
 			$this->connect_clear_blocked_state( $was_blocked );
 			return true;
@@ -3258,7 +3270,7 @@ class DB_Table {
 
 		$args = [
 			'post_type'      => self::tracked_post_types(),
-			'post_status'    => self::INDEXABLE_STATUSES,
+			'post_status'    => self::SOURCE_STATUSES,
 			'posts_per_page' => 5,
 			'fields'         => 'ids',
 			'meta_query'     => [
@@ -3494,16 +3506,15 @@ class DB_Table {
 	}
 
 	/**
-	 * Whether a post type's sources follow their post status. Attachments
-	 * inherit their parent's status, and `hyve_docs` entries are managed by
-	 * the ingest pipeline and always published.
+	 * Whether a post type's sources follow their post status. `hyve_docs`
+	 * entries are managed by the ingest pipeline and always published.
 	 *
 	 * @param string $post_type Post type.
 	 *
 	 * @return bool
 	 */
 	public static function tracks_status( $post_type ) {
-		return ! in_array( $post_type, [ 'attachment', 'hyve_docs' ], true );
+		return 'hyve_docs' !== $post_type;
 	}
 
 	/**
@@ -3549,7 +3560,7 @@ class DB_Table {
 
 		if ( Hyve_Connect::is_active() ) {
 			$this->connect_delete_source( $post_ids );
-			$this->connect_requeue_restored( $post_ids );
+			$this->requeue_restored( $post_ids );
 			return;
 		}
 
@@ -3562,6 +3573,8 @@ class DB_Table {
 		foreach ( $post_ids as $post_id ) {
 			Qdrant_API::instance()->delete_point( $post_id );
 		}
+
+		$this->requeue_restored( $post_ids );
 	}
 
 	/**
@@ -3580,15 +3593,26 @@ class DB_Table {
 	}
 
 	/**
-	 * Whether a source may be indexed: its type doesn't follow a status
-	 * (attachments, `hyve_docs`), or it is published or private.
+	 * Whether a source may be indexed: a `hyve_docs` entry, an attachment
+	 * outside the trash, or a post that is published or private.
 	 *
 	 * @param int $post_id Source post ID.
 	 *
 	 * @return bool
 	 */
 	private static function may_index( $post_id ) {
-		return ! self::tracks_status( (string) get_post_type( $post_id ) ) || self::is_indexable_status( (string) get_post_status( $post_id ) );
+		$type = (string) get_post_type( $post_id );
+
+		if ( ! self::tracks_status( $type ) ) {
+			return true;
+		}
+
+		// An attachment's own status, not its parent's: only the trash removes it.
+		if ( 'attachment' === $type ) {
+			return 'trash' !== get_post_field( 'post_status', $post_id );
+		}
+
+		return self::is_indexable_status( (string) get_post_status( $post_id ) );
 	}
 
 	/**

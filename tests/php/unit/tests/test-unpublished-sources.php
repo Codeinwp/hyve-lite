@@ -1393,4 +1393,103 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 		$this->assertSame( '', get_post_meta( $post_id, '_hyve_connect_synced_hash', true ) );
 		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_needs_update', true ) );
 	}
+
+	/**
+	 * Connect: a manual Sync's wipe of the hosted copy (nothing local was
+	 * indexed when it read) uploads again a source restored before it landed.
+	 */
+	public function test_connect_sync_wipe_requeues_a_source_restored_meanwhile() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		$post_id         = self::factory()->post->create();
+		$this->on_delete = function () use ( $post_id ) {
+			$this->on_delete = null;
+			// Published and uploaded by other requests while the Sync ran.
+			update_post_meta( $post_id, '_hyve_added', 1 );
+			update_post_meta( $post_id, '_hyve_connect_synced_hash', 'NEW' );
+		};
+
+		DB_Table::instance()->connect_reconcile();
+
+		$this->assertCount( 1, $this->kb_requests( 'delete' ) );
+		$this->assertSame( '', get_post_meta( $post_id, '_hyve_connect_synced_hash', true ) );
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_needs_update', true ) );
+	}
+
+	/**
+	 * A trashed attachment leaves the knowledge base, and comes back when
+	 * it is restored from the trash.
+	 */
+	public function test_trashed_attachment_is_withdrawn_and_restored() {
+		$attachment = self::factory()->attachment->create_object(
+			[
+				'file'           => 'guide.pdf',
+				'post_mime_type' => 'application/pdf',
+				'post_content'   => 'The guide covers HYVEGUIDE12.',
+			]
+		);
+		DB_Table::instance()->insert(
+			[
+				'post_id'      => $attachment,
+				'post_title'   => 'Guide',
+				'post_content' => 'The guide covers HYVEGUIDE12.',
+				'embeddings'   => wp_json_encode( [ 1.0, 0.0, 0.0 ] ),
+				'token_count'  => 6,
+				'post_status'  => 'processed',
+				'storage'      => 'WordPress',
+			]
+		);
+		update_post_meta( $attachment, '_hyve_added', 1 );
+
+		wp_trash_post( $attachment );
+
+		$this->assertSame( 'trash', get_post_status( $attachment ) );
+		$this->assert_withdrawn( $attachment );
+
+		wp_untrash_post( $attachment );
+
+		clean_post_cache( $attachment );
+		$this->assertSame( '1', get_post_meta( $attachment, '_hyve_added', true ) );
+		$this->assertSame( '1', get_post_meta( $attachment, '_hyve_needs_update', true ) );
+
+		update_option(
+			'hyve_settings',
+			[
+				'ai_mode' => Hyve_Connect::MODE_SELF,
+				'api_key' => 'sk-test',
+			]
+		);
+		$this->set_openai( null );
+		DB_Table::instance()->update_posts();
+
+		$this->assertSame( 1, $this->rows( $attachment ) );
+		$this->assertSame( '', get_post_meta( $attachment, '_hyve_needs_update', true ) );
+	}
+
+	/**
+	 * Qdrant: a point delete that lands after the post came back (and was
+	 * re-indexed) leaves it flagged, so its points are uploaded again.
+	 */
+	public function test_qdrant_late_point_delete_requeues_a_restored_post() {
+		$this->server = new Hyve_Fake_Qdrant( [ 'post_id', 'website_url', '_hyve_ingestion_generation', '_hyve_ingestion_pending' ] );
+		$qdrant       = new Qdrant_API( 'test-key', 'https://qdrant.test' );
+		$this->server->attach( $qdrant );
+		$this->set_qdrant( $qdrant );
+		update_option( 'hyve_qdrant_status', 'active' );
+		update_option( Qdrant_API::SCHEMA, PHP_INT_MAX );
+		update_option( Qdrant_API::SITE, Qdrant_API::site_key() );
+		$post_id              = $this->indexed_post();
+		$this->server->before = function ( $method, $path ) use ( $post_id ) {
+			if ( 'POST' === $method && str_ends_with( $path, '/points/delete' ) ) {
+				$this->server->before = null;
+				// Published and re-indexed by other requests meanwhile.
+				delete_post_meta( $post_id, '_hyve_withdrawn' );
+				update_post_meta( $post_id, '_hyve_added', 1 );
+				delete_post_meta( $post_id, '_hyve_needs_update' );
+			}
+		};
+
+		DB_Table::instance()->withdraw_sources( [ $post_id ] );
+
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_needs_update', true ) );
+	}
 }
