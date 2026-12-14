@@ -42,6 +42,7 @@ class RetrievalTest extends WP_UnitTestCase {
 		remove_all_filters( 'hyve_retrieval_history_count' );
 		remove_all_filters( 'hyve_retrieval_query' );
 		remove_all_filters( 'pre_http_request' );
+		wp_set_current_user( 0 );
 		delete_option( 'hyve_qdrant_status' );
 		$this->set_qdrant_instance( null );
 
@@ -81,6 +82,20 @@ class RetrievalTest extends WP_UnitTestCase {
 	private function commit_seeds(): void {
 		global $wpdb;
 		$wpdb->query( 'COMMIT' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+	}
+
+	/**
+	 * Send a chat turn as an administrator: only admins (the dashboard
+	 * preview) get the assembled context back in `content`.
+	 *
+	 * @param WP_REST_Request $request Chat request.
+	 *
+	 * @return array<string, mixed>
+	 */
+	private function send_chat_as_admin( WP_REST_Request $request ): array {
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+
+		return API::instance()->send_chat( $request )->get_data();
 	}
 
 	/**
@@ -517,7 +532,7 @@ class RetrievalTest extends WP_UnitTestCase {
 		$request->set_param( 'record_id', $record_id );
 		$request->set_param( 'thread_id', 'conv_q1' );
 
-		$response = API::instance()->send_chat( $request )->get_data();
+		$response = $this->send_chat_as_admin( $request );
 		$debug    = get_transient( 'hyve_debug_resp_rewrite' );
 		delete_transient( 'hyve_debug_resp_rewrite' );
 
@@ -1180,7 +1195,7 @@ class RetrievalTest extends WP_UnitTestCase {
 		$request->set_param( 'message', $message );
 		$request->set_param( 'thread_id', 'conv_local' );
 
-		$response = API::instance()->send_chat( $request )->get_data();
+		$response = $this->send_chat_as_admin( $request );
 
 		$this->assertArrayNotHasKey( 'error', $response );
 		$this->assertStringContainsString( $content, $response['content'] );
@@ -1228,7 +1243,7 @@ class RetrievalTest extends WP_UnitTestCase {
 		$request->set_param( 'message', 'Can I return an item?' );
 		$request->set_param( 'thread_id', 'conv_local' );
 
-		$response = API::instance()->send_chat( $request )->get_data();
+		$response = $this->send_chat_as_admin( $request );
 
 		$this->assertArrayNotHasKey( 'error', $response );
 		$this->assertStringContainsString( 'return any item', $response['content'] );
@@ -1450,7 +1465,7 @@ class RetrievalTest extends WP_UnitTestCase {
 		$request->set_param( 'record_id', $thread );
 		$request->set_param( 'thread_id', 'conv_local' );
 
-		$response = API::instance()->send_chat( $request )->get_data();
+		$response = $this->send_chat_as_admin( $request );
 
 		$this->assertArrayNotHasKey( 'error', $response );
 		$this->assertStringContainsString( 'Morpheus8 skin tightening', $response['content'] );
