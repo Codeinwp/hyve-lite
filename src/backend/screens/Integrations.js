@@ -321,7 +321,7 @@ export const QdrantPanel = () => {
 						<>
 							<p>
 								{ __(
-									'Could not disconnect from Qdrant. You can disconnect locally instead. Data will remain in your Qdrant cluster; remove it there before reconnecting to avoid duplicate results. The local Knowledge Base limit still applies.',
+									'Could not disconnect from Qdrant. You can disconnect locally instead. Data for this site stays in your Qdrant cluster until you reconnect, when Hyve replaces it with your local Knowledge Base. The local Knowledge Base limit still applies.',
 									'hyve-lite'
 								) }
 							</p>

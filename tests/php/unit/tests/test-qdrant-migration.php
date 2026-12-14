@@ -142,6 +142,7 @@ class QdrantMigrationTest extends WP_UnitTestCase {
 		$this->set_singleton( $this->qdrant );
 
 		update_option( 'hyve_qdrant_status', 'active' );
+		update_option( Qdrant_API::SITE, Qdrant_API::site_key() );
 		update_option(
 			'hyve_qdrant_migration',
 			[
@@ -781,6 +782,18 @@ class QdrantMigrationTest extends WP_UnitTestCase {
 		$this->seed( 'LocalMatch' );
 		$this->seed( 'Migrated', [ 0.0, 1.0, 0.0 ], 'processed', 'Qdrant' );
 		$this->seed_padding();
+		// Qdrant's point is only used while its chunk is in the local table.
+		$this->table->insert(
+			[
+				'post_id'      => 7,
+				'post_title'   => 'QdrantMatch',
+				'post_content' => 'From the cluster.',
+				'embeddings'   => wp_json_encode( [ 0.0, 1.0, 0.0 ] ),
+				'token_count'  => 10,
+				'post_status'  => 'processed',
+				'storage'      => 'Qdrant',
+			]
+		);
 		$this->qdrant->search_result = [
 			[
 				'post_id'      => 7,
