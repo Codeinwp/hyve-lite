@@ -142,6 +142,7 @@ class QdrantMigrationTest extends WP_UnitTestCase {
 		$this->set_singleton( $this->qdrant );
 
 		update_option( 'hyve_qdrant_status', 'active' );
+		update_option( Qdrant_API::SITE, Qdrant_API::site_key() );
 		update_option(
 			'hyve_qdrant_migration',
 			[

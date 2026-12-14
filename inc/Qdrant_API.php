@@ -300,6 +300,18 @@ class Qdrant_API {
 			return $payload_index;
 		}
 
+		// A collection that another site sharing the cluster recreated holds
+		// none of this site's points, though every other signal says it does.
+		if ( ! $fresh && DB_Table::instance()->get_count_by_storage( 'Qdrant' ) > 0 ) {
+			$count = $this->count_site_points();
+
+			if ( is_wp_error( $count ) ) {
+				return $count;
+			}
+
+			$fresh = 0 === $count;
+		}
+
 		// Its points are replaced from the local table: sources deleted while
 		// Qdrant was inactive must not come back, and a new cluster lacks the
 		// old one's, also when the endpoint changes while connected. Re-saving
@@ -1285,7 +1297,7 @@ class Qdrant_API {
 	 * @return void
 	 */
 	private static function check_site() {
-		if ( ( '' !== self::fresh_option( self::SITE ) && ! self::reconcile_due() ) || (int) get_option( self::UPGRADE_RETRY_AT, 0 ) > time() ) {
+		if ( ! self::reconcile_due() || (int) get_option( self::UPGRADE_RETRY_AT, 0 ) > time() ) {
 			return;
 		}
 
@@ -1323,10 +1335,8 @@ class Qdrant_API {
 	 * @return bool
 	 */
 	private static function reconcile_due() {
-		$site = self::fresh_option( self::SITE );
-
-		// '' is a connection from before this check: its points are kept until checked.
-		return self::reset_due( self::instance()->client_target() ) || ( '' !== $site && self::site_key() !== $site );
+		// '' is a connection from before this check, until its points are confirmed.
+		return self::reset_due( self::instance()->client_target() ) || self::fresh_option( self::SITE ) !== self::site_key();
 	}
 
 	/**

@@ -1137,6 +1137,39 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Re-saving settings after another site sharing the cluster recreated
+	 * the collection uploads every chunk: none of this site's points are
+	 * there, though the connection looks live.
+	 */
+	public function test_resave_after_another_site_recreated_the_collection_uploads_every_chunk() {
+		$this->seed( 10, 'First.' );
+		$this->seed( 11, 'Second.' );
+		$this->point( 10, 'Theirs.', self::OTHER_SITE );
+		$this->save_endpoint( 'https://qdrant.test' );
+
+		$this->assertTrue( $this->qdrant->init() );
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'First.', 'Second.' ], $this->contents_of( get_site_url() ) );
+		$this->assertSame( [ 'Theirs.' ], $this->contents_of( self::OTHER_SITE ) );
+	}
+
+	/**
+	 * A connection from before this update answers chat from local vectors
+	 * until the one-time check confirms this site's points.
+	 */
+	public function test_unconfirmed_connection_from_before_the_update_keeps_chat_local() {
+		delete_option( Qdrant_API::SITE );
+		$this->seed( 5, 'Ours QUOKKA.' );
+		$this->seed_padding();
+		$this->point( 5, 'Ours QUOKKA.', 'https://old-domain.test' );
+		$this->server->fail = [ 'POST /points/count' => [ 500, 'boom' ] ];
+
+		$this->assertTrue( Qdrant_API::has_pending_migration() );
+		$this->assertStringContainsString( 'Ours QUOKKA', API::instance()->search_knowledge_base( [ 1.0, 0.0, 0.0 ], 0.3, 2000 ) );
+	}
+
+	/**
 	 * An error stored by an earlier version, raw reply included, is shown
 	 * as fixed text in the migration status.
 	 */

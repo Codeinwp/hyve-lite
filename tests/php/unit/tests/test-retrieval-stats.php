@@ -355,6 +355,7 @@ class RetrievalStatsTest extends WP_UnitTestCase {
 	 */
 	public function test_qdrant_backend_and_its_cap(): void {
 		update_option( 'hyve_qdrant_status', 'active' );
+		update_option( \ThemeIsle\HyveLite\Qdrant_API::SITE, \ThemeIsle\HyveLite\Qdrant_API::site_key() );
 		$this->seed_text( 'Welcome', 'Welcome.', [ 1.0, 0.0, 0.0 ], 100, 7 );
 		$this->pad_past_budget();
 
