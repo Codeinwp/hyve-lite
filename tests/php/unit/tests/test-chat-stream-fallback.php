@@ -249,11 +249,19 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	}
 
 	/**
-	 * A fallback left waiting for a stream that then failed gets an error,
-	 * not the stream's failure marker as a reply.
+	 * A fallback left waiting for a stream that then failed is told so, and
+	 * its next fallback with the token is answered once on the stream's record.
 	 */
-	public function test_waiting_fallback_for_a_failed_stream_gets_an_error() {
-		$token = $this->start_stream();
+	public function test_waiting_fallback_for_a_failed_stream_retries_once() {
+		$token     = $this->start_stream();
+		$record_id = Threads::create_thread(
+			'How long do refunds take?',
+			[
+				'thread_id' => 'conv_visitor',
+				'sender'    => 'user',
+				'message'   => 'How long do refunds take?',
+			]
+		);
 
 		$this->assertTrue( API::claim_stream_turn( $token, 'conv_visitor' ) );
 		$this->assertSame( $token, $this->fall_back( $token )['query_run'] );
@@ -262,15 +270,27 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 			$token,
 			[
 				'failed'    => true,
-				'record_id' => null,
+				'record_id' => $record_id,
 				'thread_id' => 'conv_visitor',
 			]
 		);
 
 		$reply = $this->poll( $token );
 
-		$this->assertArrayHasKey( 'error', $reply );
+		$this->assertSame( 'stream_failed', $reply['code'] );
 		$this->assertArrayNotHasKey( 'status', $reply );
+
+		$sent = $this->fall_back( $token );
+
+		$this->assertSame( 'resp_run1', $sent['query_run'] );
+		$this->assertSame( $record_id, (int) $sent['record_id'] );
+		$this->assertSame( 1, (int) Threads::get_thread_count() );
+		$this->assertCount( 1, get_post_meta( $record_id, '_hyve_thread_data', true ) );
+
+		$this->requests = [];
+
+		$this->assertArrayHasKey( 'error', $this->fall_back( $token ) );
+		$this->assertSame( [], $this->requests );
 	}
 
 	/**
@@ -286,6 +306,56 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 		$this->assertNotEmpty( $sent['record_id'] );
 		$this->assertFalse( API::claim_stream_turn( $token, 'conv_visitor' ) );
 		$this->assertFalse( get_transient( 'hyve_stream_reply_' . $token ) );
+	}
+
+	/**
+	 * A fallback that takes the turn removes the stream's job, so a stream
+	 * request arriving after it has nothing to run.
+	 */
+	public function test_fallback_that_claims_first_cancels_the_stream_job() {
+		$token = $this->start_stream();
+
+		$this->assertNotFalse( get_transient( 'hyve_stream_job_' . $token ) );
+
+		$this->fall_back( $token );
+
+		$this->assertFalse( get_transient( 'hyve_stream_job_' . $token ) );
+	}
+
+	/**
+	 * Without a stored turn marker the setup hands out no stream token, so
+	 * the widget sends the turn through the poll flow, which answers and
+	 * records it once.
+	 */
+	public function test_setup_without_a_turn_marker_answers_through_the_poll_flow() {
+		global $wpdb;
+
+		$fail_marker = function ( $query ) {
+			return false !== strpos( $query, "'_transient_hyve_stream_turn_" ) ? 'SELECT * FROM hyve_no_such_table' : $query;
+		};
+
+		add_filter( 'query', $fail_marker );
+		$suppressed = $wpdb->suppress_errors();
+
+		$setup = $this->chat(
+			'POST',
+			[
+				'message' => 'How long do refunds take?',
+				'mode'    => 'stream',
+			]
+		)->get_data();
+
+		$wpdb->suppress_errors( $suppressed );
+		remove_filter( 'query', $fail_marker );
+
+		$this->assertArrayNotHasKey( 'stream_token', $setup );
+		$this->assertSame( 0, (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE '\\_transient\\_hyve\\_stream\\_job\\_%'" ) );
+		$this->assertSame( 0, (int) Threads::get_thread_count() );
+
+		$sent = $this->chat( 'POST', [ 'message' => 'How long do refunds take?' ] )->get_data();
+
+		$this->assertSame( 'resp_run1', $sent['query_run'] );
+		$this->assertSame( 1, (int) Threads::get_thread_count() );
 	}
 
 	/**

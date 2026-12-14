@@ -3418,7 +3418,9 @@ class API extends BaseAPI {
 		if ( 'stream' === $request->get_param( 'mode' ) ) {
 			$token = wp_generate_password( 24, false );
 
-			set_transient(
+			// A token goes out only with its turn marker and job both stored;
+			// without one the widget sends the turn again through the poll flow.
+			$stored = set_transient( self::STREAM_TURN_PREFIX . $token, 1, HOUR_IN_SECONDS ) && set_transient(
 				'hyve_stream_job_' . $token,
 				[
 					'thread_id'       => $prepared['thread_id'],
@@ -3434,15 +3436,18 @@ class API extends BaseAPI {
 				5 * MINUTE_IN_SECONDS
 			);
 
-			set_transient( self::STREAM_TURN_PREFIX . $token, 1, HOUR_IN_SECONDS );
+			$setup = [
+				'thread_id' => $prepared['thread_id'],
+				'record_id' => $request_record,
+			] + $this->context_for_caller( $prepared['context'] );
 
-			return rest_ensure_response(
-				[
-					'thread_id'    => $prepared['thread_id'],
-					'record_id'    => $request_record,
-					'stream_token' => $token,
-				] + $this->context_for_caller( $prepared['context'] )
-			);
+			if ( ! $stored ) {
+				delete_transient( self::STREAM_TURN_PREFIX . $token );
+
+				return rest_ensure_response( $setup );
+			}
+
+			return rest_ensure_response( array_merge( $setup, [ 'stream_token' => $token ] ) );
 		}
 
 		// Connect mode has no OpenAI background run; the platform answers in one
@@ -4137,6 +4142,9 @@ class API extends BaseAPI {
 	 */
 	private function stream_fallback( $token, $request ) {
 		if ( null !== self::claim_transient( self::STREAM_TURN_PREFIX . $token ) ) {
+			// This request answers the turn, so a stream that has not started never runs.
+			delete_transient( 'hyve_stream_job_' . $token );
+
 			return null;
 		}
 
@@ -4183,6 +4191,15 @@ class API extends BaseAPI {
 
 		if ( ! isset( $reply['data'] ) || ! is_array( $reply['data'] ) ) {
 			return [ 'status' => 'in_progress' ];
+		}
+
+		// The stream failed while this fallback waited: the marker stays, so
+		// the widget's next fallback with the token gets the one retry.
+		if ( ! empty( $reply['data']['failed'] ) ) {
+			return [
+				'error' => __( 'No messages found.', 'hyve-lite' ),
+				'code'  => 'stream_failed',
+			];
 		}
 
 		$reply = self::claim_transient( self::STREAM_REPLY_PREFIX . $run_id );

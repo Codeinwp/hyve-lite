@@ -128,6 +128,7 @@ class App {
 		this.runID = null;
 		this.recordID = null;
 		this.streamToken = null;
+		this.streamRetried = false;
 		this.isMenuOpen = false;
 		this.isInline = false;
 		this.teaserTimeout = null;
@@ -384,6 +385,20 @@ class App {
 				),
 			} );
 
+			// The stream this fallback waited for failed: send the turn again
+			// with its token, which the server answers once on the same record.
+			if (
+				'stream_failed' === response.code &&
+				this.streamToken &&
+				! this.streamRetried
+			) {
+				this.streamRetried = true;
+				this.removeMessage( this.runID );
+				this.addPreloaderMessage( 'hyve-preloader' );
+				await this.backgroundRequest( message );
+				return;
+			}
+
 			if ( response.error ) {
 				this.add( strings.tryAgain, 'bot' );
 				this.removeMessage( this.runID );
@@ -451,6 +466,7 @@ class App {
 		this.setLoading( true );
 		this.addPreloaderMessage( 'hyve-preloader' );
 		this.streamToken = null;
+		this.streamRetried = false;
 
 		// Try real streaming first; fall back to the poll flow when the host
 		// buffers the response or streaming isn't available.
