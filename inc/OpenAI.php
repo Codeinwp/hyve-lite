@@ -1559,10 +1559,8 @@ PROMPT;
 				}
 			}
 
-			if ( function_exists( 'connection_aborted' ) && connection_aborted() ) {
-				return 0;
-			}
-
+			// Read to the end even when the visitor disconnected: the stream owns
+			// the turn, and a waiting poll fallback is served its full reply.
 			return strlen( $chunk );
 		};
 
@@ -1603,7 +1601,7 @@ PROMPT;
 			return new \WP_Error( 'stream_http_error', sprintf( 'HTTP %d', $code ) );
 		}
 
-		if ( false === $ok && '' === $assembled && ! ( function_exists( 'connection_aborted' ) && connection_aborted() ) ) {
+		if ( false === $ok && '' === $assembled ) {
 			return new \WP_Error( 'stream_failed', $err ? $err : __( 'The response could not be streamed. Please try again.', 'hyve-lite' ) );
 		}
 

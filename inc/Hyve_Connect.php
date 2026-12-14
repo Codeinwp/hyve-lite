@@ -389,10 +389,8 @@ class Hyve_Connect {
 				}
 			}
 
-			if ( function_exists( 'connection_aborted' ) && connection_aborted() ) {
-				return 0;
-			}
-
+			// Read to the end even when the visitor disconnected: the stream owns
+			// the turn, and a waiting poll fallback is served its full reply.
 			return strlen( $chunk );
 		};
 
@@ -430,7 +428,7 @@ class Hyve_Connect {
 		}
 
 		if ( null === $result ) {
-			if ( false === $ok && ! ( function_exists( 'connection_aborted' ) && connection_aborted() ) ) {
+			if ( false === $ok ) {
 				return new \WP_Error( 'hyve_connect_stream_failed', $err ? $err : __( 'Streaming request failed.', 'hyve-lite' ) );
 			}
 
