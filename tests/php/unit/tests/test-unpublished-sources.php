@@ -1309,4 +1309,88 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_added', true ) );
 		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_needs_update', true ) );
 	}
+
+	/**
+	 * A post published again while it is being withdrawn ends flagged for
+	 * re-indexing, whichever withdrawal step the publish hook lands between.
+	 */
+	public function test_post_published_mid_withdrawal_ends_flagged() {
+		global $wpdb;
+		$post_id = $this->indexed_post( 'Raced text.', [ 'post_status' => 'draft' ] );
+		update_post_meta( $post_id, '_hyve_needs_update', 1 );
+		$publish = function ( $meta_id, $object_id, $meta_key ) use ( $post_id, $wpdb ) {
+			if ( $post_id === (int) $object_id && '_hyve_withdrawn' === $meta_key ) {
+				// Another request publishes it, and its hook runs now.
+				$wpdb->update( $wpdb->posts, [ 'post_status' => 'publish' ], [ 'ID' => $post_id ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+				clean_post_cache( $post_id );
+				do_action( 'transition_post_status', 'publish', 'draft', get_post( $post_id ) );
+			}
+		};
+		add_action( 'added_post_meta', $publish, 10, 3 );
+
+		DB_Table::instance()->withdraw_sources( [ $post_id ] );
+		remove_action( 'added_post_meta', $publish, 10 );
+
+		clean_post_cache( $post_id );
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_added', true ) );
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_needs_update', true ) );
+		$this->assertSame( '', get_post_meta( $post_id, '_hyve_withdrawn', true ) );
+	}
+
+	/**
+	 * Connect: a late-copy cleanup delete that lands after the post came
+	 * back (and its new copy was uploaded) makes it upload again.
+	 */
+	public function test_connect_late_copy_cleanup_after_restore_requeues_the_source() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		$post_id = self::factory()->post->create( [ 'post_content' => 'Batch text.' ] );
+		update_post_meta( $post_id, '_hyve_added', 1 );
+		$this->on_upsert = function () use ( $post_id ) {
+			$this->on_upsert = null;
+			$this->move( $post_id, 'draft' );
+			// The withdrawal's delete has run; the next delete is the cleanup.
+			$this->on_delete = function () use ( $post_id ) {
+				$this->on_delete = null;
+				// Published and uploaded again by other requests meanwhile.
+				delete_post_meta( $post_id, '_hyve_withdrawn' );
+				update_post_meta( $post_id, '_hyve_added', 1 );
+				update_post_meta( $post_id, '_hyve_connect_synced_hash', 'NEW' );
+			};
+		};
+
+		DB_Table::instance()->connect_run_sync();
+
+		$this->assertSame( '', get_post_meta( $post_id, '_hyve_connect_synced_hash', true ) );
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_needs_update', true ) );
+	}
+
+	/**
+	 * Connect: the same for the single-source upload's cleanup delete.
+	 */
+	public function test_connect_single_late_copy_cleanup_after_restore_requeues_the_source() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		$post_id         = self::factory()->post->create( [ 'post_content' => 'Single text.' ] );
+		$this->on_upsert = function () use ( $post_id ) {
+			$this->on_upsert = null;
+			update_post_meta( $post_id, '_hyve_added', 1 );
+			$this->move( $post_id, 'draft' );
+			$this->on_delete = function () use ( $post_id ) {
+				$this->on_delete = null;
+				delete_post_meta( $post_id, '_hyve_withdrawn' );
+				update_post_meta( $post_id, '_hyve_added', 1 );
+				update_post_meta( $post_id, '_hyve_connect_synced_hash', 'NEW' );
+			};
+		};
+
+		DB_Table::instance()->ingest_document(
+			[
+				'title'   => 'Single',
+				'content' => 'Single text.',
+			],
+			[ 'post_id' => $post_id ]
+		);
+
+		$this->assertSame( '', get_post_meta( $post_id, '_hyve_connect_synced_hash', true ) );
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_needs_update', true ) );
+	}
 }

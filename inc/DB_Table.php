@@ -1389,6 +1389,7 @@ class DB_Table {
 		// Unpublished while the upload ran: delete the late copy.
 		if ( ! $created_here && ! self::source_is_public( (int) $post_id ) ) {
 			$this->connect_delete_source( [ (int) $post_id ] );
+			$this->connect_requeue_restored( [ (int) $post_id ] );
 
 			return new \WP_Error( 'source_not_public', __( 'Only published or private content can be added to the knowledge base.', 'hyve-lite' ) );
 		}
@@ -1916,6 +1917,7 @@ class DB_Table {
 			// Withdrawn or removed while the upload ran: delete the late copy.
 			if ( ! $this->connect_still_added( (int) $post_id ) ) {
 				$this->connect_delete_source( [ (int) $post_id ] );
+				$this->connect_requeue_restored( [ (int) $post_id ] );
 
 				continue;
 			}
@@ -3532,7 +3534,6 @@ class DB_Table {
 		foreach ( $post_ids as $post_id ) {
 			// The flag goes first: queue workers and uploads check it.
 			delete_post_meta( $post_id, '_hyve_added' );
-			update_post_meta( $post_id, '_hyve_withdrawn', 1 );
 
 			foreach ( [ '_hyve_needs_update', '_hyve_connect_update_attempts', '_hyve_processing_error', '_hyve_moderation_failed', '_hyve_moderation_review', '_hyve_post_processing' ] as $key ) {
 				delete_post_meta( $post_id, $key );
@@ -3540,6 +3541,10 @@ class DB_Table {
 
 			$this->connect_forget_sync( $post_id );
 			$this->delete_by_post_id( $post_id );
+
+			// The marker goes last: a publish that restores the post from it
+			// must not have its flag cleared by the steps above.
+			update_post_meta( $post_id, '_hyve_withdrawn', 1 );
 		}
 
 		if ( Hyve_Connect::is_active() ) {
