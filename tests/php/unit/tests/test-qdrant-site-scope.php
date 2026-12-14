@@ -842,6 +842,63 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Two clusters' pending resets, written by overlapping requests, do not
+	 * overwrite each other, whether both are added or one is cleared.
+	 */
+	public function test_pending_resets_of_two_clusters_are_independent() {
+		$set = new ReflectionMethod( Qdrant_API::class, 'set_reset_pending' );
+		$set->setAccessible( true );
+		$due = new ReflectionMethod( Qdrant_API::class, 'reset_pending' );
+		$due->setAccessible( true );
+
+		foreach ( [ false, true ] as $b_due ) {
+			$fired = false;
+			$other = function ( $query ) use ( &$fired, $set, $b_due ) {
+				if ( ! $fired && preg_match( '/^\s*(INSERT|UPDATE|DELETE)/i', $query ) && false !== strpos( $query, Qdrant_API::RESET_PENDING ) ) {
+					$fired = true;
+					$set->invoke( null, 'https://b.test:6333', $b_due );
+				}
+				return $query;
+			};
+			$set->invoke( null, 'https://a.test:6333', false );
+			$set->invoke( null, 'https://b.test:6333', ! $b_due );
+			add_filter( 'query', $other );
+
+			try {
+				$set->invoke( null, 'https://a.test:6333', true );
+			} finally {
+				remove_filter( 'query', $other );
+			}
+
+			$this->assertTrue( $fired );
+			$this->assertTrue( $due->invoke( null, 'https://a.test:6333' ) );
+			$this->assertSame( $b_due, $due->invoke( null, 'https://b.test:6333' ) );
+		}
+	}
+
+	/**
+	 * When the pending reset cannot be recorded, the collection is not
+	 * created: a reset that could be lost is never started.
+	 */
+	public function test_unrecorded_pending_reset_stops_before_create() {
+		$this->seed( 10, 'First.' );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$this->server->collections = [];
+		$fail                      = function ( $query ) {
+			return preg_match( '/^\s*(INSERT|UPDATE)/i', $query ) && false !== strpos( $query, Qdrant_API::RESET_PENDING ) ? '' : $query;
+		};
+		add_filter( 'query', $fail );
+
+		try {
+			$this->assertWPError( $this->qdrant->init() );
+		} finally {
+			remove_filter( 'query', $fail );
+		}
+
+		$this->assertSame( [], $this->server->requests_to( 'PUT', '/collections/hyve' ) );
+	}
+
+	/**
 	 * An error stored by an earlier version, raw reply included, is shown
 	 * as fixed text in the migration status.
 	 */

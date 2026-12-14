@@ -79,10 +79,11 @@ class Qdrant_API {
 	public const TARGET = 'hyve_qdrant_target';
 
 	/**
-	 * Option listing the clusters whose collection was (re)created and whose
-	 * reset has not completed yet, so the next connect to each resets again.
+	 * Prefix of the per-cluster option set while a (re)created collection's
+	 * reset has not completed, so the next connect to it resets again. One
+	 * option each, so no request rewrites another cluster's.
 	 */
-	public const RESET_PENDING = 'hyve_qdrant_reset_pending';
+	public const RESET_PENDING = 'hyve_qdrant_reset_pending_';
 
 	/**
 	 * Current payload index version: 2 adds the website_url index.
@@ -246,11 +247,14 @@ class Qdrant_API {
 		}
 
 		// A recreated collection holds none of this site's chunks, until a reset completes.
-		$fresh = $moved || ! $collection_exists || 'active' !== self::fresh_option( 'hyve_qdrant_status' ) || in_array( $this->client_target(), self::pending_resets(), true );
+		$fresh = $moved || ! $collection_exists || 'active' !== self::fresh_option( 'hyve_qdrant_status' ) || self::reset_pending( $this->client_target() );
 
 		if ( ! $collection_exists ) {
 			// Due before the request: a create that reports an error may still have run.
-			self::set_reset_pending( $this->client_target(), true );
+			if ( ! self::set_reset_pending( $this->client_target(), true ) ) {
+				return new \WP_Error( 'qdrant_state_error', __( 'Hyve could not save the Qdrant connection state. Please try again.', 'hyve-lite' ) );
+			}
+
 			$create_collection = $this->create_collection();
 
 			if ( is_wp_error( $create_collection ) ) {
@@ -1061,37 +1065,34 @@ class Qdrant_API {
 	}
 
 	/**
-	 * Clusters whose reset is still due.
+	 * Whether a cluster's reset is still due.
 	 *
-	 * @return array<int, string>
+	 * @param string $target Cluster.
+	 *
+	 * @return bool
 	 */
-	private static function pending_resets() {
-		$pending = maybe_unserialize( self::fresh_option( self::RESET_PENDING ) );
-
-		return is_array( $pending ) ? array_values( array_filter( $pending, 'is_string' ) ) : [];
+	private static function reset_pending( $target ) {
+		return '' !== self::fresh_option( self::RESET_PENDING . md5( $target ) );
 	}
 
 	/**
-	 * Add a cluster to, or remove it from, the clusters whose reset is due.
+	 * Mark a cluster's reset due, or done.
 	 *
 	 * @param string $target Cluster.
 	 * @param bool   $due    Whether its reset is due.
 	 *
-	 * @return void
+	 * @return bool Whether the stored state now matches.
 	 */
 	private static function set_reset_pending( $target, $due ) {
-		$pending = array_diff( self::pending_resets(), [ $target ] );
+		$name = self::RESET_PENDING . md5( $target );
 
 		if ( $due ) {
-			$pending[] = $target;
+			update_option( $name, '1', false );
+		} else {
+			delete_option( $name );
 		}
 
-		if ( empty( $pending ) ) {
-			delete_option( self::RESET_PENDING );
-			return;
-		}
-
-		update_option( self::RESET_PENDING, array_values( $pending ), false );
+		return self::reset_pending( $target ) === $due;
 	}
 
 	/**
