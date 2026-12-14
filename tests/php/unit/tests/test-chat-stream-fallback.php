@@ -249,6 +249,31 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A fallback left waiting for a stream that then failed gets an error,
+	 * not the stream's failure marker as a reply.
+	 */
+	public function test_waiting_fallback_for_a_failed_stream_gets_an_error() {
+		$token = $this->start_stream();
+
+		$this->assertTrue( API::claim_stream_turn( $token, 'conv_visitor' ) );
+		$this->assertSame( $token, $this->fall_back( $token )['query_run'] );
+
+		API::keep_stream_reply(
+			$token,
+			[
+				'failed'    => true,
+				'record_id' => null,
+				'thread_id' => 'conv_visitor',
+			]
+		);
+
+		$reply = $this->poll( $token );
+
+		$this->assertArrayHasKey( 'error', $reply );
+		$this->assertArrayNotHasKey( 'status', $reply );
+	}
+
+	/**
 	 * A fallback that claims the turn first answers and records it, and the
 	 * stream then records nothing.
 	 */
@@ -267,9 +292,107 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	 * A token the site never issued, or one whose stream failed without
 	 * recording, gets a normal answer.
 	 */
-	public function test_fallback_with_an_unclaimed_or_unknown_token_answers_normally() {
-		$this->assertSame( 'resp_run1', $this->fall_back( 'UnknownToken000000000000' )['query_run'] );
+	public function test_fallback_for_a_stream_that_has_not_finished_answers_normally() {
 		$this->assertSame( 'resp_run1', $this->fall_back( $this->start_stream() )['query_run'] );
+	}
+
+	/**
+	 * A token the site never issued starts no run.
+	 */
+	public function test_fallback_with_an_unknown_token_is_refused() {
+		$this->assertArrayHasKey( 'error', $this->fall_back( 'UnknownToken000000000000' ) );
+		$this->assertSame( [], $this->requests );
+		$this->assertSame( 0, (int) Threads::get_thread_count() );
+	}
+
+	/**
+	 * Once a token's turn is claimed, a repeated fallback starts no new run:
+	 * after a fallback that answered it, and after the stream's reply was served.
+	 */
+	public function test_repeated_fallback_starts_no_new_run() {
+		$token = $this->start_stream();
+
+		$this->assertSame( 'resp_run1', $this->fall_back( $token )['query_run'] );
+
+		$this->requests = [];
+		$threads        = (int) Threads::get_thread_count();
+
+		$this->assertArrayHasKey( 'error', $this->fall_back( $token ) );
+		$this->assertSame( [], $this->requests );
+		$this->assertSame( $threads, (int) Threads::get_thread_count() );
+
+		$served = $this->start_stream();
+
+		API::claim_stream_turn( $served, 'conv_visitor' );
+		API::keep_stream_reply( $served, $this->stream_reply() );
+
+		$this->fall_back( $served );
+		$this->poll( $served );
+
+		$this->assertArrayHasKey( 'error', $this->fall_back( $served ) );
+		$this->assertSame( [], $this->requests );
+	}
+
+	/**
+	 * A fallback served the stream's reply is not a new request, so the rate
+	 * limit the stream setup reached does not withhold an answered turn.
+	 */
+	public function test_served_fallback_is_not_rate_limited() {
+		add_filter(
+			'hyve_chat_rate_limits',
+			function () {
+				return [ MINUTE_IN_SECONDS => 1 ];
+			},
+			20
+		);
+
+		$token = $this->start_stream();
+
+		API::claim_stream_turn( $token, 'conv_visitor' );
+		API::keep_stream_reply( $token, $this->stream_reply() );
+
+		$this->assertSame( $token, $this->fall_back( $token )['query_run'] ?? null );
+		$this->assertSame( 'completed', $this->poll( $token )['status'] );
+	}
+
+	/**
+	 * A fallback after a stream that failed and recorded the turn answers it
+	 * again on that record, without recording the visitor's message twice.
+	 */
+	public function test_fallback_after_a_failed_stream_retries_on_its_record() {
+		$token = $this->start_stream();
+
+		$this->stream_connect( $token, new WP_Error( 'connect_unavailable', 'Down.' ) );
+		update_option(
+			'hyve_settings',
+			[
+				'ai_mode' => Hyve_Connect::MODE_SELF,
+				'api_key' => 'sk-test',
+			]
+		);
+		$this->reset_openai();
+
+		$threads   = get_posts(
+			[
+				'post_type' => 'hyve_threads',
+				'fields'    => 'ids',
+			]
+		);
+		$requests  = did_filter( 'hyve_chat_request' );
+		$record_id = (int) $threads[0];
+
+		$sent = $this->fall_back( $token );
+
+		$this->assertSame( 'resp_run1', $sent['query_run'] );
+		$this->assertSame( $record_id, (int) $sent['record_id'] );
+		$this->assertSame( $requests, did_filter( 'hyve_chat_request' ) );
+		$this->assertSame( 1, (int) Threads::get_thread_count() );
+		$this->assertCount( 2, get_post_meta( $record_id, '_hyve_thread_data', true ) );
+
+		$this->requests = [];
+
+		$this->assertArrayHasKey( 'error', $this->fall_back( $token ) );
+		$this->assertSame( [], $this->requests );
 	}
 
 	/**
@@ -379,14 +502,45 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	 * A failed Connect stream records nothing: the widget falls back to
 	 * polling on the error event, and that turn records the message.
 	 */
-	public function test_connect_stream_error_records_nothing() {
+	public function test_connect_stream_error_records_the_turn_once() {
 		set_transient( 'hyve_stream_turn_TurnWithError00000000000', 1, HOUR_IN_SECONDS );
 
 		$events = $this->stream_connect( 'TurnWithError00000000000', new WP_Error( 'connect_unavailable', 'Down.' ) );
 
 		$this->assertStringContainsString( 'event: error', $events );
-		$this->assertSame( 0, (int) Threads::get_thread_count() );
-		$this->assertSame( 1, get_transient( 'hyve_stream_turn_TurnWithError00000000000' ) );
+		$this->assertSame( 1, (int) Threads::get_thread_count() );
+		$this->assertTrue( get_transient( 'hyve_stream_reply_TurnWithError00000000000' )['data']['failed'] );
+
+		// The fallback claimed this one first and records it.
+		set_transient( 'hyve_stream_turn_ErrorAfterFallback000000', 1, HOUR_IN_SECONDS );
+		API::claim_transient( 'hyve_stream_turn_ErrorAfterFallback000000' );
+
+		$this->stream_connect( 'ErrorAfterFallback000000', new WP_Error( 'connect_unavailable', 'Down.' ) );
+
+		$this->assertSame( 1, (int) Threads::get_thread_count() );
+		$this->assertFalse( get_transient( 'hyve_stream_reply_ErrorAfterFallback000000' ) );
+	}
+
+	/**
+	 * A Connect stream ending on the site's fallback message (an empty knowledge
+	 * base) records its failure once and keeps that reply, unless the widget's
+	 * poll fallback claimed the turn.
+	 */
+	public function test_connect_stream_fallback_message_records_unless_claimed() {
+		set_transient( 'hyve_stream_turn_KbUnavailableOwned000000', 1, HOUR_IN_SECONDS );
+
+		$events = $this->stream_connect( 'KbUnavailableOwned000000', new WP_Error( 'kb_unavailable', 'Purged.' ) );
+
+		$this->assertStringContainsString( 'event: done', $events );
+		$this->assertSame( 1, (int) Threads::get_thread_count() );
+		$this->assertSame( 'No answer.', get_transient( 'hyve_stream_reply_KbUnavailableOwned000000' )['data']['message'] );
+
+		set_transient( 'hyve_stream_turn_KbUnavailableClaimed0000', 1, HOUR_IN_SECONDS );
+		API::claim_transient( 'hyve_stream_turn_KbUnavailableClaimed0000' );
+
+		$this->assertStringContainsString( 'event: done', $this->stream_connect( 'KbUnavailableClaimed0000', new WP_Error( 'kb_unavailable', 'Purged.' ) ) );
+		$this->assertSame( 1, (int) Threads::get_thread_count() );
+		$this->assertFalse( get_transient( 'hyve_stream_reply_KbUnavailableClaimed0000' ) );
 	}
 
 	/**

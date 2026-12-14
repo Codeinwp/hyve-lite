@@ -262,8 +262,7 @@ class Stream {
 			$result = OpenAI::instance()->stream_response( $items, $thread_id, $on_delta );
 
 			if ( is_wp_error( $result ) ) {
-				// Nothing is recorded: the widget falls back to polling on an
-				// error event, and that turn records the message once.
+				$this->record_failed_stream( $turn, $thread_id, $record_id, $message, $is_test, (string) $result->get_error_code(), $result->get_error_message() );
 				$this->send_event( 'error', [ 'message' => $result->get_error_message() ] );
 				exit;
 			}
@@ -499,8 +498,7 @@ class Stream {
 			if ( is_string( $error_code ) && false !== strpos( $error_code, 'kb_unavailable' ) ) {
 				$this->finish_failed_turn( $token, $thread_id, $record_id, $message, $is_test, (string) $error_code, $result->get_error_message(), esc_html( $default_message ) );
 			} else {
-				// Nothing is recorded: the widget falls back to polling on an
-				// error event, and that turn records the message once.
+				$this->record_failed_stream( $token, $thread_id, $record_id, $message, $is_test, (string) $error_code, $result->get_error_message() );
 				$this->send_event( 'error', [ 'message' => Hyve_Connect::visitor_message() ] );
 			}
 
@@ -593,6 +591,39 @@ class Stream {
 		}
 
 		$this->send_event( 'done', $data );
+	}
+
+	/**
+	 * Record a failed stream's turn once, unless the widget's poll fallback
+	 * claimed it. A fallback that comes after this retries on the same record
+	 * instead of recording the message again; without one (the connection
+	 * ended after text arrived) the turn is still recorded.
+	 *
+	 * @param string   $token     Stream turn token.
+	 * @param string   $thread_id Thread id.
+	 * @param int|null $record_id Existing conversation record.
+	 * @param string   $message   Visitor message.
+	 * @param bool     $is_test   Admin live-preview chat (not recorded).
+	 * @param string   $code      The failure code.
+	 * @param string   $detail    The failure detail.
+	 *
+	 * @return void
+	 */
+	private function record_failed_stream( $token, $thread_id, $record_id, $message, $is_test, $code, $detail ) {
+		if ( ! API::claim_stream_turn( $token, $thread_id ) ) {
+			return;
+		}
+
+		$recorded = API::instance()->record_chat_failure( $thread_id, $record_id, $message, $is_test, $code, $detail );
+
+		API::keep_stream_reply(
+			$token,
+			[
+				'failed'    => true,
+				'record_id' => $recorded,
+				'thread_id' => $thread_id,
+			]
+		);
 	}
 
 	/**

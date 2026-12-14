@@ -102,6 +102,25 @@ class API extends BaseAPI {
 	private $query_rewritten = false;
 
 	/**
+	 * Whether this request retries a streamed turn whose stream failed after
+	 * recording the visitor's message, so the message is not recorded again.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var bool
+	 */
+	private $retrying = false;
+
+	/**
+	 * The thread record of the streamed turn being retried.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var int|null
+	 */
+	private $retry_record = null;
+
+	/**
 	 * A rewritten message longer than this many words, or this many characters,
 	 * is searched with its own wording ahead of the rewrite, so a condensing
 	 * rewrite cannot drop its details. Mirrors the platform's
@@ -3306,10 +3325,19 @@ class API extends BaseAPI {
 	 * @return \WP_REST_Response
 	 */
 	public function send_chat( $request ) {
-		$is_admin = current_user_can( 'manage_options' );
+		$is_admin           = current_user_can( 'manage_options' );
+		$this->retrying     = false;
+		$this->retry_record = null;
 
 		// Only the admin live preview may keep its turns out of Messages.
 		$is_test = $is_admin && (bool) $request->get_param( 'is_test' );
+
+		$stream_token = 'stream' !== $request->get_param( 'mode' ) ? (string) $request->get_param( 'stream_token' ) : '';
+
+		// A turn the stream already answered is served, not asked again, so it is no new request.
+		if ( '' !== $stream_token && self::stream_answered( $stream_token ) ) {
+			return rest_ensure_response( $this->served_stream_turn( $stream_token, $request ) );
+		}
 
 		// Public chat is metered (platform allowance in Connect mode, the site's
 		// OpenAI key otherwise). Throttle logged-out visitors per IP so a loop
@@ -3347,9 +3375,7 @@ class API extends BaseAPI {
 			);
 		}
 
-		$stream_token = (string) $request->get_param( 'stream_token' );
-
-		if ( '' !== $stream_token && 'stream' !== $request->get_param( 'mode' ) ) {
+		if ( '' !== $stream_token ) {
 			$fallback = $this->stream_fallback( $stream_token, $request );
 
 			if ( null !== $fallback ) {
@@ -3444,7 +3470,7 @@ class API extends BaseAPI {
 
 		// Test chats from the admin live preview are not recorded as threads, so
 		// they never pollute the conversation history or the analytics charts.
-		$record_id = $is_test ? null : apply_filters( 'hyve_chat_request', $thread_id, $request_record, $prepared['message'] );
+		$record_id = $is_test ? null : $this->turn_record( $thread_id, $request_record, $prepared['message'] );
 		$record_id = $record_id ? $record_id : null;
 
 		// The poll delivers only runs this site created, to the thread that sent them.
@@ -3552,7 +3578,7 @@ class API extends BaseAPI {
 		$thread_id = isset( $result['thread_id'] ) ? $result['thread_id'] : $prepared['thread_id'];
 
 		if ( ! $is_test ) {
-			$record_id = apply_filters( 'hyve_chat_request', $thread_id, $record_id, $prepared['message'] );
+			$record_id = $this->turn_record( $thread_id, $record_id, $prepared['message'] );
 		}
 
 		$token = wp_generate_password( 24, false );
@@ -4012,14 +4038,15 @@ class API extends BaseAPI {
 			return true;
 		}
 
-		// Kept before the claim, so a fallback that loses it waits for this reply.
+		// Kept before the claim, so a fallback that loses it waits for this
+		// reply; briefly, as the stream records within seconds of claiming.
 		set_transient(
 			self::STREAM_REPLY_PREFIX . $token,
 			[
 				'thread_id' => (string) $thread_id,
 				'data'      => null,
 			],
-			10 * MINUTE_IN_SECONDS
+			2 * MINUTE_IN_SECONDS
 		);
 
 		if ( null !== self::claim_transient( self::STREAM_TURN_PREFIX . $token ) ) {
@@ -4058,36 +4085,83 @@ class API extends BaseAPI {
 	}
 
 	/**
-	 * Answer the widget's poll fallback for a stream it gave up on, when the
-	 * stream recorded the turn: the poll then serves the stream's reply.
+	 * Whether a stream token names a turn its stream claimed and has not
+	 * failed: answered, or being recorded.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string $token The stream token.
+	 *
+	 * @return bool
+	 */
+	private static function stream_answered( $token ) {
+		$reply = get_transient( self::STREAM_REPLY_PREFIX . $token );
+
+		return is_array( $reply ) && empty( $reply['data']['failed'] ) && false === get_transient( self::STREAM_TURN_PREFIX . $token );
+	}
+
+	/**
+	 * The poll send reply that hands the widget a stream's answer: the stream
+	 * token is the run the poll serves.
 	 *
 	 * @since 2.1.0
 	 *
 	 * @param string                                 $token   The stream token.
 	 * @param \WP_REST_Request<array<string, mixed>> $request Request object.
 	 *
-	 * @return array<string, mixed>|null Null when the fallback answers the turn itself.
+	 * @return array<string, mixed>
+	 */
+	private function served_stream_turn( $token, $request ) {
+		$reply     = get_transient( self::STREAM_REPLY_PREFIX . $token );
+		$record_id = $request->get_param( 'record_id' );
+
+		return [
+			'thread_id' => is_array( $reply ) && ! empty( $reply['thread_id'] ) ? (string) $reply['thread_id'] : $request->get_param( 'thread_id' ),
+			'query_run' => $token,
+			'record_id' => $record_id ? $record_id : null,
+			'content'   => '',
+		];
+	}
+
+	/**
+	 * Settle the widget's poll fallback for a stream it gave up on. A turn
+	 * the stream answered is served; one it failed is retried on its record;
+	 * a token whose turn is used or unknown starts no run.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string                                 $token   The stream token.
+	 * @param \WP_REST_Request<array<string, mixed>> $request Request object.
+	 *
+	 * @return array<string, mixed>|null The reply, or null when this request answers the turn.
 	 */
 	private function stream_fallback( $token, $request ) {
 		if ( null !== self::claim_transient( self::STREAM_TURN_PREFIX . $token ) ) {
 			return null;
 		}
 
-		$reply = get_transient( self::STREAM_REPLY_PREFIX . $token );
+		$reply   = get_transient( self::STREAM_REPLY_PREFIX . $token );
+		$refused = [ 'error' => __( 'No messages found.', 'hyve-lite' ) ];
 
-		// No stream holds this turn (an unknown or expired token).
 		if ( ! is_array( $reply ) ) {
-			return null;
+			return $refused;
 		}
 
-		$record_id = $request->get_param( 'record_id' );
+		$data = isset( $reply['data'] ) && is_array( $reply['data'] ) ? $reply['data'] : [];
 
-		return [
-			'thread_id' => ! empty( $reply['thread_id'] ) ? (string) $reply['thread_id'] : $request->get_param( 'thread_id' ),
-			'query_run' => $token,
-			'record_id' => $record_id ? $record_id : null,
-			'content'   => '',
-		];
+		if ( empty( $data['failed'] ) ) {
+			return $this->served_stream_turn( $token, $request );
+		}
+
+		// Retried once: a later fallback with this token is refused.
+		if ( null === self::claim_transient( self::STREAM_REPLY_PREFIX . $token ) ) {
+			return $refused;
+		}
+
+		$this->retrying     = true;
+		$this->retry_record = ! empty( $data['record_id'] ) ? (int) $data['record_id'] : null;
+
+		return null;
 	}
 
 	/**
@@ -4113,7 +4187,7 @@ class API extends BaseAPI {
 
 		$reply = self::claim_transient( self::STREAM_REPLY_PREFIX . $run_id );
 
-		if ( ! is_array( $reply ) || ! isset( $reply['data'] ) || ! is_array( $reply['data'] ) ) {
+		if ( ! is_array( $reply ) || ! isset( $reply['data'] ) || ! is_array( $reply['data'] ) || ! empty( $reply['data']['failed'] ) ) {
 			return [ 'error' => __( 'No messages found.', 'hyve-lite' ) ];
 		}
 
@@ -4269,17 +4343,17 @@ class API extends BaseAPI {
 	 * @param string               $detail     Human-readable detail, truncated for storage.
 	 * @param array<string, mixed> $categories Flagged moderation categories, when applicable.
 	 *
-	 * @return void
+	 * @return int|null The thread record, or null when nothing was recorded.
 	 */
 	public function record_chat_failure( $thread_id, $record_id, $message, $is_test, $code, $detail = '', $categories = [] ) {
 		if ( $is_test || '' === trim( (string) $message ) ) {
-			return;
+			return null;
 		}
 
-		$record_id = apply_filters( 'hyve_chat_request', (string) $thread_id, $record_id ? $record_id : null, (string) $message );
+		$record_id = $this->turn_record( (string) $thread_id, $record_id ? $record_id : null, (string) $message );
 
 		if ( ! $record_id ) {
-			return;
+			return null;
 		}
 
 		$events = [
@@ -4309,6 +4383,28 @@ class API extends BaseAPI {
 				'debug'     => $debug,
 			]
 		);
+
+		return intval( $record_id );
+	}
+
+	/**
+	 * Record the visitor's message and return its thread record. A retried
+	 * streamed turn already recorded it, so its record is reused instead.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string          $thread_id Conversation id.
+	 * @param int|string|null $record_id Existing thread post ID.
+	 * @param string          $message   The visitor's message.
+	 *
+	 * @return mixed The thread record.
+	 */
+	private function turn_record( $thread_id, $record_id, $message ) {
+		if ( $this->retrying ) {
+			return $this->retry_record;
+		}
+
+		return apply_filters( 'hyve_chat_request', $thread_id, $record_id, $message );
 	}
 
 	/**
