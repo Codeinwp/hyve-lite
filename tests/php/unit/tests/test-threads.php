@@ -74,4 +74,143 @@ class Test_Threads extends WP_UnitTestCase {
 		// The bot reply must be reflected immediately, not after the cache TTL.
 		$this->assertSame( 2, (int) Threads::get_messages_count() );
 	}
+
+	/**
+	 * A visitor's first message, holding personal data.
+	 */
+	private const VISITOR_MESSAGE = 'Hi, I am Sam Dummy sam@dummy.example, refund order 77120 please';
+
+	/**
+	 * Submit a comment as a logged-out visitor, as wp-comments-post.php does.
+	 *
+	 * @param int $post_id Post ID.
+	 *
+	 * @return WP_Comment|WP_Error
+	 */
+	private function submit_anonymous_comment( $post_id ) {
+		wp_set_current_user( 0 );
+
+		return wp_handle_comment_submission(
+			[
+				'comment_post_ID' => $post_id,
+				'author'          => 'probe',
+				'email'           => 'probe@example.org',
+				'comment'         => 'probe ' . $post_id,
+			]
+		);
+	}
+
+	/**
+	 * Register the post type again under a pretty permalink structure.
+	 *
+	 * @param string $structure Permalink structure.
+	 *
+	 * @return void
+	 */
+	private function register_post_type_with_permalinks( $structure ) {
+		$this->set_permalink_structure( $structure );
+		( new ReflectionClass( Threads::class ) )->newInstanceWithoutConstructor()->register();
+	}
+
+	/**
+	 * A thread recorded from a chat turn takes no comments or pings.
+	 */
+	public function test_recorded_thread_rejects_anonymous_comment() {
+		$record_id = (int) apply_filters( 'hyve_chat_request', 'conv_sam', 0, self::VISITOR_MESSAGE );
+
+		$this->assertSame( 'hyve_threads', get_post_type( $record_id ) );
+		$this->assertFalse( comments_open( $record_id ) );
+		$this->assertFalse( pings_open( $record_id ) );
+
+		$result = $this->submit_anonymous_comment( $record_id );
+
+		$this->assertWPError( $result );
+		$this->assertSame( 'comment_closed', $result->get_error_code() );
+		$this->assertSame(
+			0,
+			(int) get_comments(
+				[
+					'post_id' => $record_id,
+					'count'   => true,
+				]
+			)
+		);
+	}
+
+	/**
+	 * A thread stored with comments open, as before the fix, is still closed.
+	 */
+	public function test_stored_open_thread_rejects_comment() {
+		global $wpdb;
+
+		$record_id = Threads::create_thread(
+			self::VISITOR_MESSAGE,
+			[
+				'thread_id' => 'conv_old',
+				'sender'    => 'user',
+				'message'   => self::VISITOR_MESSAGE,
+			]
+		);
+
+		$wpdb->update(
+			$wpdb->posts,
+			[
+				'comment_status' => 'open',
+				'ping_status'    => 'open',
+			],
+			[ 'ID' => $record_id ]
+		);
+		clean_post_cache( $record_id );
+
+		$this->assertSame( 'open', get_post( $record_id )->comment_status );
+		$this->assertFalse( comments_open( $record_id ) );
+		$this->assertFalse( pings_open( $record_id ) );
+
+		$result = $this->submit_anonymous_comment( $record_id );
+
+		$this->assertWPError( $result );
+		$this->assertSame( 'comment_closed', $result->get_error_code() );
+	}
+
+	/**
+	 * Neither the slug nor the permalink of a thread carries the visitor's message.
+	 */
+	public function test_thread_slug_and_permalink_hide_the_message() {
+		$this->register_post_type_with_permalinks( '/%postname%/' );
+
+		$data = [
+			'thread_id' => 'conv_slug',
+			'sender'    => 'user',
+			'message'   => self::VISITOR_MESSAGE,
+		];
+
+		$first  = Threads::create_thread( self::VISITOR_MESSAGE, $data );
+		$second = Threads::create_thread( self::VISITOR_MESSAGE, $data );
+
+		foreach ( [ $first, $second ] as $record_id ) {
+			$slug      = get_post( $record_id )->post_name;
+			$permalink = (string) get_permalink( $record_id );
+
+			$this->assertNotSame( '', $slug );
+
+			foreach ( [ 'sam', 'dummy', 'refund', '77120' ] as $word ) {
+				$this->assertStringNotContainsString( $word, $slug );
+				$this->assertStringNotContainsString( $word, $permalink );
+			}
+		}
+
+		$this->assertNotSame( get_post( $first )->post_name, get_post( $second )->post_name );
+
+		$this->register_post_type_with_permalinks( '' );
+	}
+
+	/**
+	 * Comments on an ordinary post are unaffected.
+	 */
+	public function test_comments_on_regular_post_still_work() {
+		$post_id = self::factory()->post->create( [ 'comment_status' => 'open' ] );
+
+		$this->assertTrue( comments_open( $post_id ) );
+		$this->assertInstanceOf( WP_Comment::class, $this->submit_anonymous_comment( $post_id ) );
+	}
 }

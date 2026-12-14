@@ -23,6 +23,24 @@ class Threads {
 		add_action( 'init', [ $this, 'register' ] );
 		add_action( 'hyve_chat_response', [ $this, 'record_message' ], 10, 6 );
 		add_filter( 'hyve_chat_request', [ $this, 'record_thread' ], 10, 3 );
+		add_filter( 'comments_open', [ $this, 'close_comments' ], 10, 2 );
+		add_filter( 'pings_open', [ $this, 'close_comments' ], 10, 2 );
+	}
+
+	/**
+	 * Keep comments and pings closed on threads, including ones stored open.
+	 *
+	 * @param bool         $open    Whether the post is open.
+	 * @param int|\WP_Post $post_id Post ID or object.
+	 *
+	 * @return bool
+	 */
+	public function close_comments( $open, $post_id ) {
+		if ( $open && 'hyve_threads' === get_post_type( $post_id ) ) {
+			return false;
+		}
+
+		return $open;
 	}
 
 	/**
@@ -56,12 +74,32 @@ class Threads {
 			'show_ui'            => false,
 			'show_in_menu'       => false,
 			'query_var'          => false,
-			'rewrite'            => [ 'slug' => 'threads' ],
-			'capability_type'    => 'post',
+			'rewrite'            => false,
+			// Only the plugin creates threads; core interfaces such as XML-RPC
+			// need the Hyve message capabilities.
+			'capability_type'    => [ 'hyve_thread', 'hyve_threads' ],
+			'map_meta_cap'       => false,
+			'capabilities'       => [
+				'read'                   => 'read',
+				'read_post'              => 'hyve_read_messages',
+				'read_private_posts'     => 'hyve_read_messages',
+				'edit_post'              => 'hyve_manage_messages',
+				'edit_posts'             => 'hyve_manage_messages',
+				'edit_others_posts'      => 'hyve_manage_messages',
+				'edit_private_posts'     => 'hyve_manage_messages',
+				'edit_published_posts'   => 'hyve_manage_messages',
+				'publish_posts'          => 'hyve_manage_messages',
+				'delete_post'            => 'hyve_manage_messages',
+				'delete_posts'           => 'hyve_manage_messages',
+				'delete_others_posts'    => 'hyve_manage_messages',
+				'delete_private_posts'   => 'hyve_manage_messages',
+				'delete_published_posts' => 'hyve_manage_messages',
+				'create_posts'           => 'do_not_allow',
+			],
 			'has_archive'        => false,
 			'hierarchical'       => false,
 			'show_in_rest'       => false,
-			'supports'           => [ 'title', 'editor', 'custom-fields', 'comments' ],
+			'supports'           => [ 'title', 'editor', 'custom-fields' ],
 		];
 
 		register_post_type( 'hyve_threads', $args );
@@ -230,10 +268,14 @@ class Threads {
 	public static function create_thread( $title, $data ) {
 		$post_id = wp_insert_post(
 			[
-				'post_title'   => $title,
-				'post_content' => '',
-				'post_status'  => 'publish',
-				'post_type'    => 'hyve_threads',
+				'post_title'     => $title,
+				'post_content'   => '',
+				'post_status'    => 'publish',
+				'post_type'      => 'hyve_threads',
+				// The slug would otherwise be built from the visitor's message.
+				'post_name'      => 'thread-' . wp_generate_uuid4(),
+				'comment_status' => 'closed',
+				'ping_status'    => 'closed',
 			]
 		);
 
