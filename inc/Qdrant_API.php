@@ -100,6 +100,20 @@ class Qdrant_API {
 	public const UPGRADE_RETRY_AT = 'hyve_qdrant_upgrade_retry_at';
 
 	/**
+	 * Option holding when this site's points were last counted.
+	 *
+	 * @var string
+	 */
+	public const CHECKED_AT = 'hyve_qdrant_checked_at';
+
+	/**
+	 * Seconds between counts of this site's points.
+	 *
+	 * @var int
+	 */
+	public const CHECK_INTERVAL = HOUR_IN_SECONDS;
+
+	/**
 	 * Cron hook that moves local vectors to Qdrant.
 	 *
 	 * @var string
@@ -300,16 +314,14 @@ class Qdrant_API {
 			return $payload_index;
 		}
 
-		// A collection that another site sharing the cluster recreated holds
-		// none of this site's points, though every other signal says it does.
-		if ( ! $fresh && DB_Table::instance()->get_count_by_storage( 'Qdrant' ) > 0 ) {
-			$count = $this->count_site_points();
+		// Fewer points than stored rows: another site sharing the cluster
+		// recreated the collection, though every other signal says it is live.
+		if ( ! $fresh ) {
+			$fresh = self::lacks_points( $this );
 
-			if ( is_wp_error( $count ) ) {
-				return $count;
+			if ( is_wp_error( $fresh ) ) {
+				return $fresh;
 			}
-
-			$fresh = 0 === $count;
 		}
 
 		// Its points are replaced from the local table: sources deleted while
@@ -1297,7 +1309,9 @@ class Qdrant_API {
 	 * @return void
 	 */
 	private static function check_site() {
-		if ( ! self::reconcile_due() || (int) get_option( self::UPGRADE_RETRY_AT, 0 ) > time() ) {
+		$check = (int) get_option( self::CHECKED_AT, 0 ) <= time() - self::CHECK_INTERVAL;
+
+		if ( ( ! $check && ! self::reconcile_due() ) || (int) get_option( self::UPGRADE_RETRY_AT, 0 ) > time() ) {
 			return;
 		}
 
@@ -1351,7 +1365,7 @@ class Qdrant_API {
 		$stored = self::fresh_option( self::SITE );
 		$reset  = self::reset_due( $qdrant->client_target() );
 
-		if ( ! $reset && $stored === $current ) {
+		if ( ! $reset && $stored === $current && (int) get_option( self::CHECKED_AT, 0 ) > time() - self::CHECK_INTERVAL ) {
 			return;
 		}
 
@@ -1364,20 +1378,24 @@ class Qdrant_API {
 				return;
 			}
 
+			update_option( self::CHECKED_AT, time(), false );
 			self::start_migration();
 			return;
 		}
 
-		if ( '' === $stored ) {
-			$count = $qdrant->count_site_points();
+		// Unconfirmed, or due a periodic count: every stored row needs a
+		// point under this site's URL. Fewer means the site moved, or the
+		// cluster lost them, so all are uploaded again.
+		if ( '' === $stored || $stored === $current ) {
+			$lacks = self::lacks_points( $qdrant );
 
-			if ( is_wp_error( $count ) ) {
+			if ( is_wp_error( $lacks ) || ( ! $lacks && ! self::store( self::SITE, $current, null ) ) ) {
 				update_option( self::UPGRADE_RETRY_AT, time() + self::MIGRATE_RETRY_DELAY, false );
 				return;
 			}
 
-			if ( 0 < $count || DB_Table::instance()->get_count_by_storage( 'Qdrant' ) < 1 ) {
-				update_option( self::SITE, $current );
+			if ( ! $lacks ) {
+				update_option( self::CHECKED_AT, time(), false );
 				return;
 			}
 		}
@@ -1389,7 +1407,28 @@ class Qdrant_API {
 			return;
 		}
 
+		update_option( self::CHECKED_AT, time(), false );
 		self::start_migration();
+	}
+
+	/**
+	 * Whether the cluster holds fewer of this site's points than rows
+	 * marked as stored there.
+	 *
+	 * @param Qdrant_API $qdrant Client.
+	 *
+	 * @return bool|\WP_Error
+	 */
+	private static function lacks_points( $qdrant ) {
+		$rows = DB_Table::instance()->get_count_by_storage( 'Qdrant' );
+
+		if ( $rows < 1 ) {
+			return false;
+		}
+
+		$count = $qdrant->count_site_points();
+
+		return is_wp_error( $count ) ? $count : $count < $rows;
 	}
 
 	/**

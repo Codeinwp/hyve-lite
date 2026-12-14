@@ -78,7 +78,7 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 		$openai->setValue( null, null );
 		remove_action( Qdrant_API::MIGRATE_HOOK, [ $this->qdrant, 'migrate_data' ] );
 		$this->set_singleton( null );
-		foreach ( [ 'hyve_qdrant_status', 'hyve_qdrant_migration', Qdrant_API::ERROR_OPTION_KEY, Qdrant_API::MIGRATE_RETRY_AT, Qdrant_API::MIGRATE_LOCK, Qdrant_API::RESET_LOCK, Qdrant_API::CONNECTION, Qdrant_API::SCHEMA, Qdrant_API::SITE, Qdrant_API::TARGET, Qdrant_API::RESET_PENDING, Qdrant_API::UPGRADE_RETRY_AT, 'hyve_settings' ] as $option ) {
+		foreach ( [ 'hyve_qdrant_status', 'hyve_qdrant_migration', Qdrant_API::ERROR_OPTION_KEY, Qdrant_API::MIGRATE_RETRY_AT, Qdrant_API::MIGRATE_LOCK, Qdrant_API::RESET_LOCK, Qdrant_API::CHECKED_AT, Qdrant_API::CONNECTION, Qdrant_API::SCHEMA, Qdrant_API::SITE, Qdrant_API::TARGET, Qdrant_API::RESET_PENDING, Qdrant_API::UPGRADE_RETRY_AT, 'hyve_settings' ] as $option ) {
 			delete_option( $option );
 		}
 		wp_clear_scheduled_hook( Qdrant_API::MIGRATE_HOOK );
@@ -1167,6 +1167,47 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 
 		$this->assertTrue( Qdrant_API::has_pending_migration() );
 		$this->assertStringContainsString( 'Ours QUOKKA', API::instance()->search_knowledge_base( [ 1.0, 0.0, 0.0 ], 0.3, 2000 ) );
+	}
+
+	/**
+	 * A site that moved before this update and indexed more content since
+	 * has points under both URLs: the first check uploads every chunk under
+	 * the current one.
+	 */
+	public function test_site_moved_before_the_update_with_newer_points_is_reuploaded() {
+		delete_option( Qdrant_API::SITE );
+		$this->seed( 5, 'Older.' );
+		$this->seed( 6, 'Newer.' );
+		$this->point( 5, 'Older.', 'https://old-domain.test' );
+		$this->point( 6, 'Newer.', get_site_url() );
+
+		$this->assertTrue( Qdrant_API::has_pending_migration() );
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'Newer.', 'Older.' ], array_values( array_unique( $this->contents_of( get_site_url() ) ) ) );
+	}
+
+	/**
+	 * A collection recreated without this site's points, with no settings
+	 * save, is found by the next periodic count: chat answers from local
+	 * vectors until every chunk is uploaded again.
+	 */
+	public function test_collection_recreated_without_a_save_is_reuploaded() {
+		$this->seed( 5, 'Ours QUOKKA.' );
+		$this->seed_padding();
+		$this->point( 5, 'Ours QUOKKA.', get_site_url() );
+		update_option( Qdrant_API::CHECKED_AT, time() );
+		$this->assertFalse( Qdrant_API::has_pending_migration() );
+
+		$this->server->collections[ Qdrant_API::COLLECTION_NAME ]['points'] = [];
+		update_option( Qdrant_API::CHECKED_AT, time() - Qdrant_API::CHECK_INTERVAL - 1 );
+
+		$this->assertTrue( Qdrant_API::has_pending_migration() );
+		$this->assertStringContainsString( 'Ours QUOKKA', API::instance()->search_knowledge_base( [ 1.0, 0.0, 0.0 ], 0.3, 2000 ) );
+
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'Ours QUOKKA.', 'Padding content.' ], $this->contents_of( get_site_url() ) );
 	}
 
 	/**
