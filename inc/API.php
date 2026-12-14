@@ -4149,7 +4149,6 @@ class API extends BaseAPI {
 			'thread_id' => is_array( $reply ) && ! empty( $reply['thread_id'] ) ? (string) $reply['thread_id'] : $request->get_param( 'thread_id' ),
 			'query_run' => $token,
 			'record_id' => $record_id ? $record_id : null,
-			'content'   => '',
 		];
 	}
 

@@ -218,6 +218,7 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 
 		$this->assertSame( $token, $sent['query_run'] );
 		$this->assertSame( 'conv_visitor', $sent['thread_id'] );
+		$this->assertArrayNotHasKey( 'content', $sent );
 
 		$reply = $this->poll( $token );
 
