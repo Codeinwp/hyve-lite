@@ -140,6 +140,14 @@ class Qdrant_API {
 	public const MIGRATE_LOCK_TTL = 10 * MINUTE_IN_SECONDS;
 
 	/**
+	 * Option held while this site's points are reset, so resets run one at
+	 * a time. Same claim and TTL as the migration lock.
+	 *
+	 * @var string
+	 */
+	public const RESET_LOCK = 'hyve_qdrant_reset_lock';
+
+	/**
 	 * Qdrant Client. Unset when the stored credentials are incomplete.
 	 *
 	 * @var Qdrant|null
@@ -246,6 +254,28 @@ class Qdrant_API {
 			return $collection_exists;
 		}
 
+		$lock = self::acquire_lock( self::RESET_LOCK );
+
+		if ( false === $lock ) {
+			return new \WP_Error( 'qdrant_busy', __( 'Hyve is already updating this site\'s data in Qdrant. Please try again in a few minutes.', 'hyve-lite' ) );
+		}
+
+		try {
+			return $this->connect_locked( $moved, $collection_exists );
+		} finally {
+			self::release_lock( $lock, self::RESET_LOCK );
+		}
+	}
+
+	/**
+	 * Connect while holding the reset lock.
+	 *
+	 * @param bool $moved             Whether it differs from the saved endpoint.
+	 * @param bool $collection_exists Whether the collection exists.
+	 *
+	 * @return bool|\WP_Error
+	 */
+	private function connect_locked( $moved, $collection_exists ) {
 		// A recreated collection holds none of this site's chunks, until a reset completes.
 		$fresh = $moved || ! $collection_exists || 'active' !== self::fresh_option( 'hyve_qdrant_status' ) || self::reset_pending( $this->client_target() );
 
@@ -355,10 +385,12 @@ class Qdrant_API {
 	 *
 	 * @since 2.0.5
 	 *
+	 * @param string $name Lock option.
+	 *
 	 * @return array{token: string, time: int}|false
 	 */
-	private static function get_lock() {
-		$lock = get_option( self::MIGRATE_LOCK, false );
+	private static function get_lock( $name = self::MIGRATE_LOCK ) {
+		$lock = get_option( $name, false );
 
 		if ( ! is_array( $lock ) || ! isset( $lock['token'], $lock['time'] ) || ! is_string( $lock['token'] ) || ! is_int( $lock['time'] ) ) {
 			return false;
@@ -375,19 +407,21 @@ class Qdrant_API {
 	 *
 	 * @since 2.0.5
 	 *
+	 * @param string $name Lock option.
+	 *
 	 * @return string|false The token to release it with, or false when another run holds it.
 	 */
-	private static function acquire_lock() {
+	private static function acquire_lock( $name = self::MIGRATE_LOCK ) {
 		global $wpdb;
 
-		$lock = self::get_lock();
+		$lock = self::get_lock( $name );
 
 		if ( false !== $lock && $lock['time'] > time() - self::MIGRATE_LOCK_TTL ) {
 			return false;
 		}
 
 		if ( false !== $lock ) {
-			self::delete_lock( $lock );
+			self::delete_lock( $lock, $name );
 		}
 
 		$token = wp_generate_uuid4();
@@ -400,11 +434,11 @@ class Qdrant_API {
 		$claimed = $wpdb->query(
 			$wpdb->prepare(
 				"INSERT IGNORE INTO $wpdb->options (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
-				self::MIGRATE_LOCK,
+				$name,
 				maybe_serialize( $value )
 			)
 		);
-		wp_cache_delete( self::MIGRATE_LOCK, 'options' );
+		wp_cache_delete( $name, 'options' );
 		wp_cache_delete( 'notoptions', 'options' );
 
 		if ( 1 !== $claimed ) {
@@ -420,14 +454,15 @@ class Qdrant_API {
 	 * @since 2.0.5
 	 *
 	 * @param string $token The token acquire_lock() returned.
+	 * @param string $name  Lock option.
 	 *
 	 * @return void
 	 */
-	private static function release_lock( $token ) {
-		$lock = self::get_lock();
+	private static function release_lock( $token, $name = self::MIGRATE_LOCK ) {
+		$lock = self::get_lock( $name );
 
 		if ( false !== $lock && $lock['token'] === $token ) {
-			self::delete_lock( $lock );
+			self::delete_lock( $lock, $name );
 		}
 	}
 
@@ -437,20 +472,21 @@ class Qdrant_API {
 	 * @since 2.0.5
 	 *
 	 * @param array{token: string, time: int} $lock The stored lock.
+	 * @param string                          $name Lock option.
 	 *
 	 * @return void
 	 */
-	private static function delete_lock( array $lock ) {
+	private static function delete_lock( array $lock, $name = self::MIGRATE_LOCK ) {
 		global $wpdb;
 
 		$wpdb->query(
 			$wpdb->prepare(
 				"DELETE FROM $wpdb->options WHERE option_name = %s AND option_value = %s",
-				self::MIGRATE_LOCK,
+				$name,
 				maybe_serialize( $lock )
 			)
 		);
-		wp_cache_delete( self::MIGRATE_LOCK, 'options' );
+		wp_cache_delete( $name, 'options' );
 	}
 
 	/**
@@ -471,6 +507,11 @@ class Qdrant_API {
 		}
 
 		self::check_site();
+
+		// Qdrant may lack this site's chunks until a reset or URL change completes.
+		if ( self::reconcile_due() ) {
+			return true;
+		}
 
 		if ( DB_Table::instance()->get_unmigrated_count() < 1 ) {
 			return false;
@@ -1244,17 +1285,63 @@ class Qdrant_API {
 	 * @return void
 	 */
 	private static function check_site() {
-		$qdrant  = self::instance();
-		$target  = $qdrant->client_target();
-		$stored  = (string) get_option( self::SITE, '' );
-		$current = self::site_key();
-		$reset   = '' !== $target && ( ! in_array( self::fresh_option( self::TARGET ), [ '', $target ], true ) || self::reset_pending( $target ) );
-
-		if ( ! $reset && $stored === $current ) {
+		if ( ( '' !== self::fresh_option( self::SITE ) && ! self::reconcile_due() ) || (int) get_option( self::UPGRADE_RETRY_AT, 0 ) > time() ) {
 			return;
 		}
 
-		if ( (int) get_option( self::UPGRADE_RETRY_AT, 0 ) > time() ) {
+		$lock = self::acquire_lock( self::RESET_LOCK );
+
+		// Another reset is running; it stays due until one completes.
+		if ( false === $lock ) {
+			return;
+		}
+
+		try {
+			self::reconcile();
+		} finally {
+			self::release_lock( $lock, self::RESET_LOCK );
+		}
+	}
+
+	/**
+	 * Whether the saved cluster's reset is due: the connection state is
+	 * another cluster's (overlapping settings saves), or its reset did not
+	 * finish.
+	 *
+	 * @param string $target Saved cluster.
+	 *
+	 * @return bool
+	 */
+	private static function reset_due( $target ) {
+		return '' !== $target && ( ! in_array( self::fresh_option( self::TARGET ), [ '', $target ], true ) || self::reset_pending( $target ) );
+	}
+
+	/**
+	 * Whether a reset or an upload under the site's URL is unfinished, so
+	 * Qdrant may lack this site's chunks.
+	 *
+	 * @return bool
+	 */
+	private static function reconcile_due() {
+		$site = self::fresh_option( self::SITE );
+
+		// '' is a connection from before this check: its points are kept until checked.
+		return self::reset_due( self::instance()->client_target() ) || ( '' !== $site && self::site_key() !== $site );
+	}
+
+	/**
+	 * Reset the saved cluster, or upload under a new URL, under the reset lock.
+	 *
+	 * @return void
+	 */
+	private static function reconcile() {
+		$qdrant  = self::instance();
+		$current = self::site_key();
+		// Read again: the reset that held the lock may have completed it.
+		$stored = self::fresh_option( self::SITE );
+		$reset  = self::reset_due( $qdrant->client_target() );
+
+		if ( ! $reset && $stored === $current ) {
 			return;
 		}
 
@@ -1593,23 +1680,35 @@ class Qdrant_API {
 		// Report what is actually left in the table rather than a counter the
 		// cron may never have advanced.
 		$remaining = DB_Table::instance()->get_unmigrated_count();
-		$total     = max( (int) ( $status['total'] ?? 0 ), $remaining );
 
 		if ( $remaining > 0 ) {
 			self::rearm_migration();
 		}
 
+		$due = self::reconcile_due();
+
+		// An unfinished reset or URL change uploads every row again.
+		if ( $due ) {
+			$remaining += DB_Table::instance()->get_count_by_storage( 'Qdrant' );
+		}
+
+		$total  = max( (int) ( $status['total'] ?? 0 ), $remaining );
 		$status = [
 			'total'       => $total,
 			'current'     => max( 0, $total - $remaining ),
-			'in_progress' => $remaining > 0,
+			'in_progress' => $remaining > 0 || $due,
 		];
 
 		$error = get_option( self::ERROR_OPTION_KEY, false );
 
-		if ( $remaining > 0 && is_array( $error ) && ! empty( $error['date'] ) ) {
+		if ( $status['in_progress'] && is_array( $error ) && ! empty( $error['date'] ) ) {
 			// Fixed text by code: an earlier version stored the remote reply.
 			$status['error'] = is_numeric( $error['code'] ?? 0 ) ? self::safe_message( (int) ( $error['code'] ?? 0 ) ) : (string) ( $error['message'] ?? '' );
+		}
+
+		// A failed attempt waits for its retry.
+		if ( $due && ! isset( $status['error'] ) && (int) get_option( self::UPGRADE_RETRY_AT, 0 ) > time() ) {
+			$status['error'] = __( 'this site\'s data could not be replaced', 'hyve-lite' );
 		}
 
 		return $status;

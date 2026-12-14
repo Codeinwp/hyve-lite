@@ -78,7 +78,7 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 		$openai->setValue( null, null );
 		remove_action( Qdrant_API::MIGRATE_HOOK, [ $this->qdrant, 'migrate_data' ] );
 		$this->set_singleton( null );
-		foreach ( [ 'hyve_qdrant_status', 'hyve_qdrant_migration', Qdrant_API::ERROR_OPTION_KEY, Qdrant_API::MIGRATE_RETRY_AT, Qdrant_API::MIGRATE_LOCK, Qdrant_API::CONNECTION, Qdrant_API::SCHEMA, Qdrant_API::SITE, Qdrant_API::TARGET, Qdrant_API::RESET_PENDING, Qdrant_API::UPGRADE_RETRY_AT, 'hyve_settings' ] as $option ) {
+		foreach ( [ 'hyve_qdrant_status', 'hyve_qdrant_migration', Qdrant_API::ERROR_OPTION_KEY, Qdrant_API::MIGRATE_RETRY_AT, Qdrant_API::MIGRATE_LOCK, Qdrant_API::RESET_LOCK, Qdrant_API::CONNECTION, Qdrant_API::SCHEMA, Qdrant_API::SITE, Qdrant_API::TARGET, Qdrant_API::RESET_PENDING, Qdrant_API::UPGRADE_RETRY_AT, 'hyve_settings' ] as $option ) {
 			delete_option( $option );
 		}
 		wp_clear_scheduled_hook( Qdrant_API::MIGRATE_HOOK );
@@ -984,6 +984,156 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 
 		$this->assertSame( [ 'First.', 'Second.' ], $this->contents_of( get_site_url() ) );
 		$this->assertFalse( Qdrant_API::has_pending_migration() );
+	}
+
+	/**
+	 * Run a callback once, when a reset clears its due flag.
+	 *
+	 * @param callable $callback Runs before the clear.
+	 * @param bool     $fired    Set once it ran.
+	 *
+	 * @return callable The query filter, to remove.
+	 */
+	private function before_reset_clear( $callback, &$fired ) {
+		$fired  = false;
+		$filter = function ( $query ) use ( $callback, &$fired ) {
+			if ( ! $fired && preg_match( '/^\s*DELETE/i', $query ) && false !== strpos( $query, Qdrant_API::RESET_PENDING ) ) {
+				$fired = true;
+				$callback();
+			}
+			return $query;
+		};
+		add_filter( 'query', $filter );
+
+		return $filter;
+	}
+
+	/**
+	 * Mark this cluster's reset due.
+	 */
+	private function mark_reset_due() {
+		$set = new ReflectionMethod( Qdrant_API::class, 'set_reset_pending' );
+		$set->setAccessible( true );
+		$set->invoke( null, $this->qdrant->client_target(), true );
+	}
+
+	/**
+	 * A check from chat during a save's reset, after a batch uploaded under
+	 * the new connection, does not start a second reset that could delete
+	 * those points after the first one is done.
+	 */
+	public function test_check_during_a_saves_reset_does_not_reset_again() {
+		$this->seed( 10, 'First.' );
+		$this->seed( 11, 'Second.' );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$this->server->collections = [];
+		$filter                    = $this->before_reset_clear(
+			function () {
+				$this->qdrant->migrate_data();
+				$fail = $this->fail_storage_update();
+				Qdrant_API::has_pending_migration();
+				remove_filter( 'query', $fail );
+			},
+			$fired
+		);
+
+		try {
+			$this->assertTrue( $this->qdrant->init() );
+		} finally {
+			remove_filter( 'query', $filter );
+		}
+
+		$this->assertTrue( $fired );
+		Qdrant_API::has_pending_migration();
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'First.', 'Second.' ], $this->contents_of( get_site_url() ) );
+	}
+
+	/**
+	 * A save during a reset that chat started is refused rather than run
+	 * as a second reset.
+	 */
+	public function test_save_during_a_checks_reset_is_refused() {
+		$this->seed( 10, 'First.' );
+		$this->seed( 11, 'Second.' );
+		$this->point( 10, 'First.', get_site_url() );
+		$this->point( 11, 'Second.', get_site_url() );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$this->mark_reset_due();
+		$filter = $this->before_reset_clear(
+			function () {
+				$this->qdrant->migrate_data();
+				$fail = $this->fail_storage_update();
+				$this->assertWPError( $this->qdrant->init() );
+				remove_filter( 'query', $fail );
+			},
+			$fired
+		);
+
+		try {
+			Qdrant_API::has_pending_migration();
+		} finally {
+			remove_filter( 'query', $filter );
+		}
+
+		$this->assertTrue( $fired );
+		Qdrant_API::has_pending_migration();
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'First.', 'Second.' ], $this->contents_of( get_site_url() ) );
+	}
+
+	/**
+	 * After a reset fails past its delete, chat answers from local vectors
+	 * and the status shows the unfinished work with an error.
+	 */
+	public function test_failed_reset_keeps_chat_local_and_shows_in_status() {
+		$this->seed( 5, 'Ours QUOKKA.' );
+		$this->seed_padding();
+		$this->point( 5, 'Ours QUOKKA.', get_site_url() );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$this->mark_reset_due();
+		$fail = $this->fail_storage_update();
+
+		try {
+			Qdrant_API::has_pending_migration();
+		} finally {
+			remove_filter( 'query', $fail );
+		}
+
+		$this->assertSame( [], $this->contents_of( get_site_url() ) );
+		$this->assertTrue( Qdrant_API::has_pending_migration() );
+		$this->assertStringContainsString( 'Ours QUOKKA', API::instance()->search_knowledge_base( [ 1.0, 0.0, 0.0 ], 0.3, 2000 ) );
+
+		$status = Qdrant_API::migration_status();
+		$this->assertTrue( $status['in_progress'] );
+		$this->assertNotEmpty( $status['error'] );
+	}
+
+	/**
+	 * After a URL change fails, chat answers from local vectors and the
+	 * status shows the unfinished work with an error.
+	 */
+	public function test_failed_url_change_keeps_chat_local_and_shows_in_status() {
+		update_option( Qdrant_API::SITE, 'old-domain.test' );
+		$this->seed( 5, 'Ours QUOKKA.' );
+		$this->seed_padding();
+		$this->point( 5, 'Ours QUOKKA.', 'https://old-domain.test' );
+		$fail = $this->fail_storage_update();
+
+		try {
+			Qdrant_API::has_pending_migration();
+		} finally {
+			remove_filter( 'query', $fail );
+		}
+
+		$this->assertTrue( Qdrant_API::has_pending_migration() );
+		$this->assertStringContainsString( 'Ours QUOKKA', API::instance()->search_knowledge_base( [ 1.0, 0.0, 0.0 ], 0.3, 2000 ) );
+
+		$status = Qdrant_API::migration_status();
+		$this->assertTrue( $status['in_progress'] );
+		$this->assertNotEmpty( $status['error'] );
 	}
 
 	/**
