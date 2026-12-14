@@ -3562,6 +3562,8 @@ class DB_Table {
 	/**
 	 * Whether a source may stay indexed, read fresh from the database.
 	 *
+	 * @phpstan-impure
+	 *
 	 * @param int $post_id Source post ID.
 	 *
 	 * @return bool
@@ -3677,8 +3679,9 @@ class DB_Table {
 	public function delete_posts( array $posts ): void {
 		$twenty = array_slice( $posts, 0, 20 );
 
+		// A delete that can't reach the platform is queued and retried.
 		if ( Hyve_Connect::is_active() && ! empty( $twenty ) ) {
-			Hyve_Connect::instance()->kb_delete( $twenty );
+			$this->connect_delete_source( $twenty );
 		}
 
 		foreach ( $twenty as $id ) {

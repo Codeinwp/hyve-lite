@@ -700,4 +700,20 @@ class ConnectDisconnectOutageTest extends WP_UnitTestCase {
 		$this->assertSame( Hyve_Connect::MODE_CONNECT, $this->mode() );
 		$this->assertSame( 2, $pages );
 	}
+
+	/**
+	 * The over-limit prune keeps a hosted delete it couldn't send and retries it.
+	 */
+	public function test_prune_queues_a_hosted_delete_it_could_not_send() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		$post_id = self::factory()->post->create();
+		update_post_meta( $post_id, '_hyve_added', 1 );
+		update_post_meta( $post_id, '_hyve_connect_synced_hash', 'HASH' );
+		$this->platform = 'down';
+
+		DB_Table::instance()->delete_posts( [ $post_id ] );
+
+		$this->assertSame( [ $post_id ], get_option( DB_Table::CONNECT_DELETE_OPTION ) );
+		$this->assertNotFalse( wp_next_scheduled( DB_Table::CONNECT_DELETE_HOOK ) );
+	}
 }

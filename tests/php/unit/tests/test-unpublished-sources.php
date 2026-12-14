@@ -1286,4 +1286,27 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_added', true ) );
 		$this->assertSame( '', get_post_meta( $post_id, '_hyve_withdrawn', true ) );
 	}
+
+	/**
+	 * A post published again while its draft hook was withdrawing it (the
+	 * publish hook found nothing to restore yet) ends indexed.
+	 */
+	public function test_post_published_while_its_draft_hook_withdraws_is_restored() {
+		global $wpdb;
+		$post_id = $this->indexed_post( 'Raced text.', [ 'post_status' => 'draft' ] );
+		$publish = function ( $meta_id, $object_id, $meta_key ) use ( $post_id, $wpdb ) {
+			if ( $post_id === (int) $object_id && '_hyve_withdrawn' === $meta_key ) {
+				$wpdb->update( $wpdb->posts, [ 'post_status' => 'publish' ], [ 'ID' => $post_id ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			}
+		};
+		add_action( 'added_post_meta', $publish, 10, 3 );
+
+		do_action( 'transition_post_status', 'draft', 'publish', get_post( $post_id ) );
+		remove_action( 'added_post_meta', $publish, 10 );
+
+		clean_post_cache( $post_id );
+		$this->assertSame( '', get_post_meta( $post_id, '_hyve_withdrawn', true ) );
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_added', true ) );
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_needs_update', true ) );
+	}
 }

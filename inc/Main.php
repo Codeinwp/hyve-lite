@@ -1221,6 +1221,11 @@ class Main {
 
 		if ( $added ) {
 			$this->table->withdraw_sources( [ $post->ID ] );
+
+			// Published again meanwhile: its hook ran before the marker existed.
+			if ( DB_Table::source_is_public( $post->ID ) ) {
+				$this->table->restore_source( $post->ID );
+			}
 		}
 	}
 
