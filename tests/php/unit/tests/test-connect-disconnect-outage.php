@@ -624,4 +624,80 @@ class ConnectDisconnectOutageTest extends WP_UnitTestCase {
 		$this->assertSame( Hyve_Connect::MODE_CONNECT, $this->mode() );
 		$this->assertNotContains( 'delete:all', $this->calls );
 	}
+
+	/**
+	 * Turning Qdrant off while a Clear runs can't write Connect back on.
+	 */
+	public function test_qdrant_deactivate_waits_for_the_connect_lease() {
+		update_option(
+			'hyve_settings',
+			[
+				'ai_mode'         => Hyve_Connect::MODE_SELF,
+				'qdrant_api_key'  => 'key',
+				'qdrant_endpoint' => 'https://qdrant.example',
+			]
+		);
+		$this->hold_wipe_lock();
+		$request = new WP_REST_Request( 'POST', '/hyve/v1/qdrant' );
+		$request->set_param( 'force', true );
+
+		$response = API::instance()->qdrant_deactivate( $request )->get_data();
+
+		$this->assertArrayHasKey( 'error', $response );
+		$this->assertSame( 'https://qdrant.example', Main::get_settings()['qdrant_endpoint'] );
+	}
+
+	/**
+	 * An import whose lease was taken over (it ran past the TTL) stops
+	 * instead of writing rows after another disconnect.
+	 */
+	public function test_import_stops_when_its_lease_is_taken_over() {
+		$this->connected_site();
+		$post_id = self::factory()->post->create();
+		$pages   = 0;
+		remove_filter( 'pre_http_request', [ $this, 'fake_platform' ], 10 );
+		add_filter(
+			'pre_http_request',
+			function ( $pre, $args ) use ( $post_id, &$pages ) {
+				$body = json_decode( (string) $args['body'], true );
+				if ( 'export' !== ( $body['action'] ?? '' ) ) {
+					return [
+						'response' => [ 'code' => 200 ],
+						'body'     => "event: job_complete\ndata: {}\n\n",
+					];
+				}
+				++$pages;
+				if ( 2 === $pages ) {
+					// Another request took the expired lease.
+					global $wpdb;
+					$wpdb->update( $wpdb->options, [ 'option_value' => time() . ':other' ], [ 'option_name' => DB_Table::CONNECT_WIPE_LOCK ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+				}
+				$data = [
+					'model'       => 'text-embedding-3-small',
+					'items'       => [
+						[
+							'id'          => $post_id,
+							'chunk_index' => $pages,
+							'content'     => 'Chunk ' . $pages,
+							'embedding'   => [ 0.1 ],
+							'token_count' => 1,
+						],
+					],
+					'next_cursor' => $pages < 3 ? 'page-' . ( $pages + 1 ) : null,
+				];
+				return [
+					'response' => [ 'code' => 200 ],
+					'body'     => "event: job_complete\ndata: " . wp_json_encode( $data ) . "\n\n",
+				];
+			},
+			10,
+			2
+		);
+
+		$response = $this->disconnect( 'import' );
+
+		$this->assertArrayHasKey( 'error', $response );
+		$this->assertSame( Hyve_Connect::MODE_CONNECT, $this->mode() );
+		$this->assertSame( 2, $pages );
+	}
 }

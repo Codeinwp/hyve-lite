@@ -1191,4 +1191,99 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 		$this->assertArrayNotHasKey( 'error', $response );
 		$this->assertStringNotContainsString( 'HYVEMARKERA7731', $response['content'] );
 	}
+
+	/**
+	 * A failed schedule leaves the one-time sweep due, so a later load
+	 * schedules it again.
+	 */
+	public function test_sweep_marker_waits_for_a_scheduled_sweep() {
+		delete_option( DB_Table::WITHDRAW_SWEPT_OPTION );
+		wp_clear_scheduled_hook( DB_Table::WITHDRAW_HOOK );
+		$fail = function ( $pre, $event ) {
+			return DB_Table::WITHDRAW_HOOK === $event->hook ? false : $pre;
+		};
+		add_filter( 'pre_schedule_event', $fail, 10, 2 );
+
+		new DB_Table();
+		remove_filter( 'pre_schedule_event', $fail, 10 );
+
+		$this->assertFalse( get_option( DB_Table::WITHDRAW_SWEPT_OPTION ) );
+
+		new DB_Table();
+
+		$this->assertNotFalse( wp_next_scheduled( DB_Table::WITHDRAW_HOOK ) );
+		$this->assertNotFalse( get_option( DB_Table::WITHDRAW_SWEPT_OPTION ) );
+	}
+
+	/**
+	 * A chunk withdrawn while chat reads it never puts cached text in the prompt.
+	 */
+	public function test_text_of_a_chunk_withdrawn_mid_read_is_not_served() {
+		update_option(
+			'hyve_settings',
+			[
+				'ai_mode' => Hyve_Connect::MODE_SELF,
+				'api_key' => 'sk-test',
+			]
+		);
+		$this->set_openai( null );
+		global $wpdb;
+		$withdrawn = $this->indexed_post( 'The launch code is HYVEMARKERA7731.' );
+		foreach ( [ 'Our opening hours are HYVEKEPTB4410.', 'Parking is free on HYVEKEPTC22.' ] as $text ) {
+			$kept = $this->indexed_post( $text );
+			$wpdb->update( $wpdb->prefix . 'hyve', [ 'embeddings' => wp_json_encode( [ 0.6, 0.8, 0.0 ] ) ], [ 'post_id' => $kept ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		}
+		$row = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT id FROM %i WHERE post_id = %d', $wpdb->prefix . 'hyve', $withdrawn ) );
+		DB_Table::instance()->get_post_data( $row );
+
+		// The withdrawal lands as chat reads the chunk's text, cached or live.
+		$done     = false;
+		$withdraw = function ( $value ) use ( $withdrawn, &$done ) {
+			if ( ! $done ) {
+				$done = true;
+				DB_Table::instance()->withdraw_sources( [ $withdrawn ] );
+			}
+			return $value;
+		};
+		$live     = function ( $query ) use ( $withdraw ) {
+			if ( false !== strpos( $query, 'SELECT post_id, post_title, post_content' ) ) {
+				$withdraw( null );
+			}
+			return $query;
+		};
+		add_filter( 'transient_' . DB_Table::CACHE_PREFIX . 'hyve_post_data_' . $row, $withdraw );
+		add_filter( 'query', $live );
+		$budget = function () {
+			return 20;
+		};
+		add_filter( 'hyve_chat_context_token_limit', $budget );
+		$request = new WP_REST_Request( 'POST', '/hyve/v1/chat' );
+		$request->set_param( 'message', 'What is the launch code?' );
+		$request->set_param( 'thread_id', 'conv_local' );
+		$response = API::instance()->send_chat( $request )->get_data();
+		remove_filter( 'hyve_chat_context_token_limit', $budget );
+		remove_filter( 'transient_' . DB_Table::CACHE_PREFIX . 'hyve_post_data_' . $row, $withdraw );
+		remove_filter( 'query', $live );
+
+		$this->assertTrue( $done );
+
+		$this->assertArrayNotHasKey( 'error', $response );
+		$this->assertStringNotContainsString( 'HYVEMARKERA7731', $response['content'] );
+	}
+
+	/**
+	 * A status change handled after a later one (two requests out of order)
+	 * follows the stored status, not the event's.
+	 */
+	public function test_a_late_status_event_follows_the_stored_status() {
+		$post_id = $this->indexed_post();
+		$post    = get_post( $post_id );
+
+		// The draft request's hook runs after the post was published again.
+		do_action( 'transition_post_status', 'draft', 'publish', $post );
+
+		$this->assertSame( 1, $this->rows( $post_id ) );
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_added', true ) );
+		$this->assertSame( '', get_post_meta( $post_id, '_hyve_withdrawn', true ) );
+	}
 }

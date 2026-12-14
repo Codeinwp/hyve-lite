@@ -82,6 +82,13 @@ class API extends BaseAPI {
 	private $retrieval_stats = null;
 
 	/**
+	 * The Connect lease a running disconnect holds (renewed by a long import).
+	 *
+	 * @var string
+	 */
+	private $connect_lease = '';
+
+	/**
 	 * Debug information collected while preparing the current chat turn (the
 	 * retrieval query, threshold and matched chunks), attached to the recorded
 	 * bot message so the history shows what led to the reply.
@@ -1615,6 +1622,30 @@ class API extends BaseAPI {
 	 * @throws \Exception If Qdrant API fails.
 	 */
 	public function qdrant_deactivate( $request = null ) {
+		// It rewrites the settings: hold the Connect lease so it can't undo a
+		// disconnect that lands meanwhile.
+		$lease = DB_Table::connect_lease();
+
+		if ( false === $lease ) {
+			return rest_ensure_response( [ 'error' => __( 'Another change to Hyve Connect is being saved. Try again in a moment.', 'hyve-lite' ) ] );
+		}
+
+		try {
+			return $this->qdrant_deactivate_held( $request );
+		} finally {
+			Lease::release( DB_Table::CONNECT_WIPE_LOCK, $lease );
+		}
+	}
+
+	/**
+	 * Run qdrant_deactivate() under the Connect lease.
+	 *
+	 * @param \WP_REST_Request<array{force?: bool}>|null $request Optional local-only disconnect.
+	 *
+	 * @return \WP_REST_Response
+	 * @throws \Exception If Qdrant API fails.
+	 */
+	private function qdrant_deactivate_held( $request ) {
 		try {
 			$force       = null !== $request && true === $request->get_param( 'force' );
 			$deactivated = $force ? true : Qdrant_API::instance()->disconnect();
@@ -1700,10 +1731,13 @@ class API extends BaseAPI {
 			return rest_ensure_response( [ 'error' => __( 'Another change to Hyve Connect is being saved. Try again in a moment.', 'hyve-lite' ) ] );
 		}
 
+		$this->connect_lease = $lease;
+
 		try {
 			return $this->connect_disconnect_held( $mode );
 		} finally {
-			Lease::release( DB_Table::CONNECT_WIPE_LOCK, $lease );
+			Lease::release( DB_Table::CONNECT_WIPE_LOCK, $this->connect_lease );
+			$this->connect_lease = '';
 		}
 	}
 
@@ -1733,6 +1767,10 @@ class API extends BaseAPI {
 			$imported = $this->connect_import();
 
 			if ( is_wp_error( $imported ) ) {
+				if ( 'connect_lease_lost' === $imported->get_error_code() ) {
+					return $refuse( $imported->get_error_message() );
+				}
+
 				return $refuse(
 					$this->connect_is_unreachable( $imported )
 						? __( "Hyve Connect can't be reached, so your content can't be imported right now. Try again later, or choose to clear your knowledge base to disconnect now.", 'hyve-lite' )
@@ -1858,6 +1896,15 @@ class API extends BaseAPI {
 				if ( is_wp_error( $batch ) ) {
 					return $batch;
 				}
+
+				// A long import keeps the lease; one that lost it writes nothing more.
+				$renewed = Lease::renew( DB_Table::CONNECT_WIPE_LOCK, $this->connect_lease );
+
+				if ( false === $renewed ) {
+					return new \WP_Error( 'connect_lease_lost', __( 'Another change to Hyve Connect took over while importing. Try again.', 'hyve-lite' ) );
+				}
+
+				$this->connect_lease = $renewed;
 
 				// The export vectors are only reusable if they share the local
 				// embedding space; importing a different model's vectors would make
@@ -2357,19 +2404,14 @@ class API extends BaseAPI {
 		$candidates = [];
 
 		foreach ( array_slice( $matched, 0, $limit ) as $article ) {
-			// Read live: the cached vectors and text can outlive a removed or
-			// withdrawn row.
-			$post_id = $this->table->get_post_id( $article['id'] );
+			// Read live: the cached vectors can outlive a removed or withdrawn row.
+			$article_data = $this->table->get_chunk( $article['id'] );
 
-			if ( null === $post_id ) {
+			if ( null === $article_data ) {
 				continue;
 			}
 
-			$post_id      = (int) $post_id;
-			$article_data = $this->table->get_post_data( $article['id'] );
-			if ( empty( $article_data ) ) {
-				continue;
-			}
+			$post_id = (int) $article_data['post_id'];
 
 			$candidates[] = [
 				'key'     => self::candidate_key( $post_id, (string) $article_data['post_content'] ),

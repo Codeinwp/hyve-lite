@@ -1203,14 +1203,23 @@ class Main {
 			return;
 		}
 
-		if ( DB_Table::is_indexable_status( $new_status ) ) {
-			if ( get_post_meta( $post->ID, '_hyve_withdrawn', true ) ) {
+		$added     = get_post_meta( $post->ID, '_hyve_added', true );
+		$withdrawn = get_post_meta( $post->ID, '_hyve_withdrawn', true );
+
+		if ( ! $added && ! $withdrawn ) {
+			return;
+		}
+
+		// Follow the stored status, not the event's: the hooks of two quick
+		// changes in separate requests can run out of order.
+		if ( DB_Table::source_is_public( $post->ID ) ) {
+			if ( $withdrawn ) {
 				$this->table->restore_source( $post->ID );
 			}
 			return;
 		}
 
-		if ( get_post_meta( $post->ID, '_hyve_added', true ) ) {
+		if ( $added ) {
 			$this->table->withdraw_sources( [ $post->ID ] );
 		}
 	}

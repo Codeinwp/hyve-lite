@@ -242,9 +242,9 @@ class DB_Table {
 		}
 
 		// Sources unpublished before withdrawal existed are removed right away.
-		if ( ! get_option( self::WITHDRAW_SWEPT_OPTION ) ) {
+		// Marked only once scheduled, so a failed schedule is tried again.
+		if ( ! get_option( self::WITHDRAW_SWEPT_OPTION ) && ( wp_next_scheduled( self::WITHDRAW_HOOK ) || wp_schedule_single_event( time(), self::WITHDRAW_HOOK ) ) ) {
 			update_option( self::WITHDRAW_SWEPT_OPTION, 1 );
-			wp_schedule_single_event( time(), self::WITHDRAW_HOOK );
 		}
 
 		if ( ! $this->table_exists() || version_compare( $this->version, get_option( $this->table_name . '_db_version' ), '>' ) ) {
@@ -764,6 +764,30 @@ class DB_Table {
 		preg_match_all( '/(?<![\p{L}\p{N}\p{M}])(?:(?:(?=\p{L})[\p{Arabic}\p{Hebrew}\x{AC00}-\x{D7A3}]){2}|[\x{AC00}-\x{D7A3}])(?![\p{L}\p{N}\p{M}])/u', $query, $matches );
 
 		return array_slice( array_values( array_unique( $matches[0] ) ), 0, $limit );
+	}
+
+	/**
+	 * A chunk row's source, title and text, read live (no cache): chat uses
+	 * it so a removed or withdrawn chunk is never served.
+	 *
+	 * @param int $id The row ID.
+	 *
+	 * @return array{post_id: string, post_title: string, post_content: string}|null
+	 */
+	public function get_chunk( $id ) {
+		global $wpdb;
+
+		$row = $wpdb->get_row( $wpdb->prepare( 'SELECT post_id, post_title, post_content FROM %i WHERE id = %d', $this->table_name, $id ), ARRAY_A );
+
+		if ( ! is_array( $row ) ) {
+			return null;
+		}
+
+		return [
+			'post_id'      => (string) ( $row['post_id'] ?? '' ),
+			'post_title'   => (string) ( $row['post_title'] ?? '' ),
+			'post_content' => (string) ( $row['post_content'] ?? '' ),
+		];
 	}
 
 	/**
