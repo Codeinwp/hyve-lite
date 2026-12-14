@@ -229,6 +229,65 @@ class EmptyKbTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * The default message is sent HTML-escaped, as on every other path the
+	 * widget renders it, while the owner's record keeps the plain text.
+	 */
+	public function test_empty_kb_default_message_is_escaped(): void {
+		update_option(
+			'hyve_settings',
+			[
+				'ai_mode'         => Hyve_Connect::MODE_SELF,
+				'api_key'         => 'sk-test',
+				'default_message' => 'Sorry & goodbye',
+			]
+		);
+
+		foreach ( [ '', 'stream' ] as $mode ) {
+			$this->assertSame( 'Sorry &amp; goodbye', $this->send( $mode )['error'] );
+		}
+
+		$threads  = get_posts(
+			[
+				'post_type' => 'hyve_threads',
+				'fields'    => 'ids',
+			]
+		);
+		$messages = get_post_meta( (int) $threads[0], '_hyve_thread_data', true );
+		$event    = end( $messages );
+
+		$this->assertSame( 'Sorry & goodbye', $event['debug']['detail'] );
+
+		update_option(
+			'hyve_settings',
+			[
+				'ai_mode'         => Hyve_Connect::MODE_CONNECT,
+				'default_message' => 'Sorry & goodbye',
+			]
+		);
+		set_transient( 'hyve_connect_stats', [ 'kb' => [ 'chunks' => 3 ] ], MINUTE_IN_SECONDS );
+
+		remove_all_filters( 'pre_http_request' );
+		add_filter(
+			'pre_http_request',
+			function () {
+				$data = [
+					'thread_id' => 'th-empty',
+					'answered'  => false,
+					'reply'     => '',
+					'retrieval' => 'kb_empty',
+				];
+
+				return [
+					'response' => [ 'code' => 200 ],
+					'body'     => 'event: job_complete' . "\n" . 'data: ' . wp_json_encode( $data ) . "\n\n",
+				];
+			}
+		);
+
+		$this->assertSame( 'Sorry &amp; goodbye', $this->send()['error'] );
+	}
+
+	/**
 	 * Connect, streaming: the platform's `kb_empty` outcome ends the stream
 	 * with the default message as a `done` event, recorded like the poll path.
 	 */
@@ -327,7 +386,7 @@ class EmptyKbTest extends WP_UnitTestCase {
 		add_filter(
 			'hyve_chat_reply_data',
 			function ( $data ) {
-				$data['message'] .= '<img src=x onerror=alert(1)>';
+				$data['message'] .= '<img src=x onerror=alert(1)><img src="https://attacker.invalid/p.png"><a href="https://attacker.invalid/c" style="position:fixed">c</a>';
 				return $data;
 			}
 		);
@@ -351,6 +410,8 @@ class EmptyKbTest extends WP_UnitTestCase {
 		$this->assertStringContainsString( 'event: done', $events );
 		$this->assertStringContainsString( '<p>Hi<\\/p>', $events );
 		$this->assertStringNotContainsString( 'onerror', $events );
+		$this->assertStringNotContainsString( 'p.png', $events );
+		$this->assertStringNotContainsString( 'position', $events );
 	}
 
 	/**

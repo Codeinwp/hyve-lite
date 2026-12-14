@@ -1255,10 +1255,13 @@ PROMPT;
 	}
 
 	/**
-	 * Limit provider-generated reply markup to the HTML WordPress permits in posts.
+	 * Limit reply markup to the formatting tags a chat bubble needs.
 	 *
-	 * Model instructions are not an output-safety boundary. Every live reply is
-	 * normalized here before it reaches an HTML-rendering browser sink.
+	 * Model instructions are not an output-safety boundary: text in the context
+	 * or the visitor's message can steer the model. Every reply is normalized
+	 * here before it reaches an HTML-rendering browser sink, including the
+	 * Messages screen in wp-admin, so no inline style, no class but the
+	 * source-link ones, and no image that loads from another host.
 	 *
 	 * A "<" that cannot open a tag is escaped first: browsers show it as text,
 	 * but kses would read it as a tag and drop the words that follow.
@@ -1268,7 +1271,148 @@ PROMPT;
 	 * @return string
 	 */
 	public static function sanitize_chat_response( $response ) {
-		return wp_kses_post( (string) preg_replace( '/<(?![a-zA-Z\/!?])/', '&lt;', $response ) );
+		$html = wp_kses( (string) preg_replace( '/<(?![a-zA-Z\/!?])/', '&lt;', $response ), self::reply_allowed_html() );
+
+		// kses ends every tag at its first ">", so this matches whole tags.
+		return (string) preg_replace_callback( '/<img\b[^>]*>/i', [ __CLASS__, 'filter_reply_image' ], $html );
+	}
+
+	/**
+	 * The tags and attributes a reply may carry. A class is kept only when it
+	 * is one of the source-link names (wp-admin has fixed-position classes).
+	 *
+	 * @return array<string, array<string, true|array{values: array<int, string>}>>
+	 */
+	private static function reply_allowed_html() {
+		$tags  = array_fill_keys( [ 'h2', 'h3', 'h4', 'p', 'br', 'strong', 'b', 'em', 'i', 'ul', 'ol', 'li', 'pre', 'code', 'blockquote', 'table', 'thead', 'tbody', 'tr', 'th', 'td' ], [] );
+		$class = [ 'values' => [ 'hyve-source', 'hyve-source__intro', 'hyve-source__link', 'hyve-source__label' ] ];
+
+		$tags['a']    = array_merge( array_fill_keys( [ 'href', 'title', 'target', 'rel', 'aria-label' ], true ), [ 'class' => $class ] );
+		$tags['img']  = array_fill_keys( [ 'src', 'alt', 'title', 'width', 'height' ], true );
+		$tags['div']  = [ 'class' => $class ];
+		$tags['span'] = [ 'class' => $class ];
+
+		return $tags;
+	}
+
+	/**
+	 * Keep an image only when it loads from the site itself.
+	 *
+	 * @param array<int, string> $matches The matched img tag.
+	 *
+	 * @return string
+	 */
+	private static function filter_reply_image( $matches ) {
+		$tag = new \WP_HTML_Tag_Processor( $matches[0] );
+		$src = $tag->next_tag() ? $tag->get_attribute( 'src' ) : null;
+
+		return is_string( $src ) && self::is_site_media_url( $src ) ? $matches[0] : '';
+	}
+
+	/**
+	 * Whether an image URL loads from the site itself.
+	 *
+	 * The URL is read the way a browser reads it: tabs and newlines removed,
+	 * backslashes as slashes. A relative path is the site's own; anything with
+	 * a scheme or "//" must name an allowed host.
+	 *
+	 * @param string $url The decoded src value.
+	 *
+	 * @return bool
+	 */
+	private static function is_site_media_url( $url ) {
+		$url = str_replace( [ "\t", "\n", "\r", '\\' ], [ '', '', '', '/' ], $url );
+		$url = trim( $url, "\x00..\x20" );
+
+		if ( '' === $url ) {
+			return false;
+		}
+
+		if ( 0 === strpos( $url, '//' ) ) {
+			$url = 'https:' . $url;
+		} elseif ( 1 !== preg_match( '/^[a-z][a-z0-9+.\-]*:/i', $url ) ) {
+			return true;
+		}
+
+		$host = wp_parse_url( $url, PHP_URL_HOST );
+		$port = wp_parse_url( $url, PHP_URL_PORT );
+
+		if ( ! is_string( $host ) || ! in_array( self::normalize_host( $host ), self::media_hosts(), true ) ) {
+			return false;
+		}
+
+		// Another port on the same host is another server.
+		return null === $port || in_array( $port, self::media_ports(), true );
+	}
+
+	/**
+	 * The site's own URLs: home, WordPress and uploads.
+	 *
+	 * @return array<int, string>
+	 */
+	private static function site_urls() {
+		return [ home_url(), site_url(), wp_get_upload_dir()['baseurl'] ];
+	}
+
+	/**
+	 * The ports reply images may load from: the defaults and the site's own.
+	 *
+	 * @return array<int, int>
+	 */
+	private static function media_ports() {
+		$ports = [ 80, 443 ];
+
+		foreach ( self::site_urls() as $site_url ) {
+			$port = wp_parse_url( $site_url, PHP_URL_PORT );
+
+			if ( is_int( $port ) ) {
+				$ports[] = $port;
+			}
+		}
+
+		return $ports;
+	}
+
+	/**
+	 * The hosts reply images may load from: the site's own and its uploads.
+	 *
+	 * @return array<int, string>
+	 */
+	private static function media_hosts() {
+		$hosts = [];
+
+		foreach ( self::site_urls() as $site_url ) {
+			$host = wp_parse_url( $site_url, PHP_URL_HOST );
+
+			if ( is_string( $host ) ) {
+				$hosts[] = $host;
+			}
+		}
+
+		/**
+		 * Filters the hosts images in chat replies may load from.
+		 *
+		 * An image on any other host, or on a port other than the default or
+		 * the site's own, is removed from the reply, so it can't send the
+		 * visitor's question off-site. Add a CDN or offloaded-media host here
+		 * when replies show images from it.
+		 *
+		 * @param array<int, string> $hosts Host names, e.g. `cdn.example.com`.
+		 */
+		$hosts = apply_filters( 'hyve_chat_media_allowed_hosts', $hosts );
+
+		return array_values( array_map( [ __CLASS__, 'normalize_host' ], array_filter( (array) $hosts, 'is_string' ) ) );
+	}
+
+	/**
+	 * Lowercase a host name and drop a trailing dot.
+	 *
+	 * @param string $host Host name.
+	 *
+	 * @return string
+	 */
+	private static function normalize_host( $host ) {
+		return rtrim( strtolower( $host ), '.' );
 	}
 
 	/**

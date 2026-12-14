@@ -98,7 +98,7 @@ class Threads {
 			[
 				'thread_id' => $thread_id,
 				'sender'    => 'bot',
-				'message'   => wp_kses_post( $response ),
+				'message'   => (string) $response,
 				'display'   => isset( $message['display'] ) && is_array( $message['display'] ) ? $message['display'] : null,
 				'debug'     => ! empty( $debug ) ? $debug : null,
 			]
@@ -169,10 +169,33 @@ class Threads {
 	}
 
 	/**
+	 * Apply the reply markup policy to a stored transcript's bot entries, so
+	 * conversations recorded before it render safely in Messages.
+	 *
+	 * @param mixed $entries The stored `_hyve_thread_data` value.
+	 *
+	 * @return mixed
+	 */
+	public static function sanitize_transcript( $entries ) {
+		if ( ! is_array( $entries ) ) {
+			return $entries;
+		}
+
+		foreach ( $entries as $index => $entry ) {
+			if ( is_array( $entry ) && 'bot' === ( $entry['sender'] ?? '' ) && isset( $entry['message'] ) && is_string( $entry['message'] ) ) {
+				$entries[ $index ]['message'] = OpenAI::sanitize_chat_response( $entry['message'] );
+			}
+		}
+
+		return $entries;
+	}
+
+	/**
 	 * Build a stored transcript entry, carrying an optional `display` (skill
 	 * cards or choices) alongside the message so history matches what was shown,
 	 * and an optional `debug` trace (answered flag, retrieval sources and
-	 * scores, tools) so the reply can be explained after the fact.
+	 * scores, tools) so the reply can be explained after the fact. Bot replies
+	 * are stored under the reply markup policy.
 	 *
 	 * @param array<string, mixed> $data The message data.
 	 *
@@ -182,7 +205,7 @@ class Threads {
 		$entry = [
 			'time'    => time(),
 			'sender'  => $data['sender'],
-			'message' => wp_kses_post( $data['message'] ),
+			'message' => 'bot' === $data['sender'] ? OpenAI::sanitize_chat_response( (string) $data['message'] ) : wp_kses_post( $data['message'] ),
 		];
 
 		if ( ! empty( $data['display'] ) && is_array( $data['display'] ) ) {
