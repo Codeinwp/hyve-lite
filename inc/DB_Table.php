@@ -127,6 +127,70 @@ class DB_Table {
 	const PROCESSING_STALL = 300;
 
 	/**
+	 * Post statuses a source may have while it is indexed.
+	 *
+	 * @var array<int, string>
+	 */
+	const INDEXABLE_STATUSES = [ 'publish', 'private' ];
+
+	/**
+	 * Stored statuses of the sources Hyve Connect hosts: attachments are
+	 * stored as `inherit` and don't follow a status of their own.
+	 *
+	 * @var array<int, string>
+	 */
+	const CONNECT_SOURCE_STATUSES = [ 'publish', 'private', 'inherit' ];
+
+	/**
+	 * Cron hook that continues withdrawing unpublished sources.
+	 *
+	 * @var string
+	 */
+	const WITHDRAW_HOOK = 'hyve_withdraw_unpublished';
+
+	/**
+	 * Unpublished sources withdrawn per sweep run.
+	 *
+	 * @var int
+	 */
+	const WITHDRAW_BATCH = 20;
+
+	/**
+	 * Option set once the first sweep after updating has been scheduled.
+	 *
+	 * @var string
+	 */
+	const WITHDRAW_SWEPT_OPTION = 'hyve_unpublished_swept';
+
+	/**
+	 * Option marking a hosted knowledge base that a disconnect could not delete.
+	 *
+	 * @var string
+	 */
+	const CONNECT_WIPE_OPTION = 'hyve_connect_wipe_pending';
+
+	/**
+	 * Cron hook that retries the pending hosted wipe.
+	 *
+	 * @var string
+	 */
+	const CONNECT_WIPE_HOOK = 'hyve_lite_connect_wipe';
+
+	/**
+	 * Lease held while a hosted wipe runs, so a retry and a re-enable never overlap.
+	 *
+	 * @var string
+	 */
+	const CONNECT_WIPE_LOCK = 'hyve_connect_wipe_lock';
+
+	/**
+	 * Seconds after which a wipe lease is considered abandoned.
+	 *
+	 * @var int
+	 */
+	const CONNECT_WIPE_LOCK_TTL = 300;
+
+	/**
 	 * The single instance of the class.
 	 *
 	 * @var DB_Table
@@ -174,6 +238,12 @@ class DB_Table {
 
 		if ( ! wp_next_scheduled( 'hyve_update_posts' ) ) {
 			wp_schedule_event( time(), 'hourly', 'hyve_update_posts' );
+		}
+
+		// Sources unpublished before withdrawal existed are removed right away.
+		if ( ! get_option( self::WITHDRAW_SWEPT_OPTION ) ) {
+			update_option( self::WITHDRAW_SWEPT_OPTION, 1 );
+			wp_schedule_single_event( time(), self::WITHDRAW_HOOK );
 		}
 
 		if ( ! $this->table_exists() || version_compare( $this->version, get_option( $this->table_name . '_db_version' ), '>' ) ) {
@@ -982,9 +1052,9 @@ class DB_Table {
 		$post_id = (int) ( $args['post_id'] ?? 0 );
 
 		// The row reports the latest attempt. Moderation has its own meta, and
-		// a busy source is not a failure.
+		// a busy or unpublished source is not a failure.
 		if ( is_wp_error( $result ) ) {
-			if ( in_array( $result->get_error_code(), [ 'content_failed_moderation', 'ingestion_in_progress' ], true ) ) {
+			if ( in_array( $result->get_error_code(), [ 'content_failed_moderation', 'ingestion_in_progress', 'source_not_public' ], true ) ) {
 				delete_post_meta( $post_id, '_hyve_processing_error' );
 			} else {
 				$this->record_processing_error( $post_id, $result, false );
@@ -1013,6 +1083,11 @@ class DB_Table {
 		// added in either mode.
 		if ( '' === Tokenizer::html_to_text( (string) ( $doc['content'] ?? '' ) ) ) {
 			return new \WP_Error( 'empty_content', __( 'There is no text content to index.', 'hyve-lite' ) );
+		}
+
+		// Only published and private posts are indexed; withdrawal removes the rest.
+		if ( empty( $args['create'] ) && ! empty( $args['post_id'] ) && ! self::is_indexable_status( (string) get_post_status( (int) $args['post_id'] ) ) ) {
+			return new \WP_Error( 'source_not_public', __( 'Only published or private content can be added to the knowledge base.', 'hyve-lite' ) );
 		}
 
 		// Connect mode ships the whole document to the platform, which chunks,
@@ -1286,6 +1361,13 @@ class DB_Table {
 			return new \WP_Error( 'connect_index_failed', __( 'Hyve Connect could not index this content.', 'hyve-lite' ) );
 		}
 
+		// Unpublished while the upload ran: delete the late copy.
+		if ( ! $created_here && ! self::source_is_public( (int) $post_id ) ) {
+			$this->connect_delete_source( [ (int) $post_id ] );
+
+			return new \WP_Error( 'source_not_public', __( 'Only published or private content can be added to the knowledge base.', 'hyve-lite' ) );
+		}
+
 		update_post_meta( $post_id, '_hyve_added', 1 );
 		// Cleared here on success. ingest_document() also clears it when moderation rejects a retry.
 		delete_post_meta( $post_id, '_hyve_processing_error' );
@@ -1471,7 +1553,8 @@ class DB_Table {
 					'compare' => 'NOT EXISTS',
 				],
 			],
-			$limit
+			$limit,
+			self::CONNECT_SOURCE_STATUSES
 		);
 	}
 
@@ -1569,7 +1652,7 @@ class DB_Table {
 		foreach ( $post_ids as $post_id ) {
 			$post_id = (int) $post_id;
 
-			if ( $post_id <= 0 || ! get_post( $post_id ) ) {
+			if ( $post_id <= 0 || ! self::is_indexable_status( (string) get_post_status( $post_id ) ) ) {
 				continue;
 			}
 
@@ -1801,6 +1884,13 @@ class DB_Table {
 					new \WP_Error( 'connect_index_failed', __( 'Hyve Connect could not index this content.', 'hyve-lite' ) ),
 					false
 				);
+
+				continue;
+			}
+
+			// Withdrawn or removed while the upload ran: delete the late copy.
+			if ( ! $this->connect_still_added( (int) $post_id ) ) {
+				$this->connect_delete_source( [ (int) $post_id ] );
 
 				continue;
 			}
@@ -2453,14 +2543,16 @@ class DB_Table {
 	 *
 	 * @param array<int, array<string, mixed>> $meta_query A meta_query clause list.
 	 * @param int                              $limit      Max ids (-1 for all).
+	 * @param string|array<int, string>        $statuses   Post statuses to match.
+	 * @param array<int, string>|null          $types      Post types to match; the Connect indexed types by default.
 	 *
 	 * @return array<int>
 	 */
-	public function connect_source_ids( array $meta_query, $limit = -1 ) {
+	public function connect_source_ids( array $meta_query, $limit = -1, $statuses = 'any', $types = null ) {
 		return get_posts(
 			[
-				'post_type'      => $this->connect_indexed_post_types(),
-				'post_status'    => 'any',
+				'post_type'      => $types ?? $this->connect_indexed_post_types(),
+				'post_status'    => $statuses,
 				'fields'         => 'ids',
 				'posts_per_page' => $limit,
 				'meta_query'     => $meta_query, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- one-off Connect read, not a hot path.
@@ -2558,8 +2650,181 @@ class DB_Table {
 			return;
 		}
 
-		delete_option( self::CONNECT_DELETE_OPTION );
+		// Acknowledge only what was sent: ids queued meanwhile stay queued.
+		wp_cache_delete( self::CONNECT_DELETE_OPTION, 'options' );
+		wp_cache_delete( 'alloptions', 'options' );
+		$queued = get_option( self::CONNECT_DELETE_OPTION, [] );
+		$left   = is_array( $queued ) ? array_values( array_diff( array_map( 'intval', $queued ), $pending ) ) : [];
+
+		if ( empty( $left ) ) {
+			delete_option( self::CONNECT_DELETE_OPTION );
+		} else {
+			update_option( self::CONNECT_DELETE_OPTION, $left );
+		}
+
+		$this->connect_requeue_restored( $pending );
 		Hyve_Connect::flush_stats();
+	}
+
+	/**
+	 * Upload again the sources added back to the knowledge base while their
+	 * hosted delete was in flight: the delete removed the new copy.
+	 *
+	 * @param array<int> $post_ids Source post IDs just deleted on the platform.
+	 *
+	 * @return void
+	 */
+	private function connect_requeue_restored( array $post_ids ) {
+		foreach ( $post_ids as $post_id ) {
+			wp_cache_delete( $post_id, 'post_meta' );
+
+			if ( get_post_meta( $post_id, '_hyve_added', true ) ) {
+				$this->connect_forget_sync( $post_id );
+				update_post_meta( $post_id, '_hyve_needs_update', 1 );
+				wp_schedule_single_event( time(), 'hyve_update_posts' );
+			}
+		}
+	}
+
+	/**
+	 * Whether a disconnect left a hosted copy that still has to be deleted.
+	 *
+	 * @return bool
+	 */
+	public function connect_wipe_pending() {
+		return false !== get_option( self::CONNECT_WIPE_OPTION );
+	}
+
+	/**
+	 * Remember that the hosted copy could not be deleted, and retry later.
+	 *
+	 * @return void
+	 */
+	public function connect_mark_wipe_pending() {
+		update_option( self::CONNECT_WIPE_OPTION, [ 'attempts' => 0 ], false );
+		wp_clear_scheduled_hook( self::CONNECT_WIPE_HOOK );
+		wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::CONNECT_WIPE_HOOK );
+	}
+
+	/**
+	 * Delete the whole hosted copy a disconnect left behind. On success,
+	 * nothing is pending any more: the wipe also covers every queued
+	 * per-source delete. On failure, the retry backs off from five minutes
+	 * up to a day.
+	 *
+	 * Runs under a lease, so a retry and a re-enable never overlap: a wipe
+	 * landing after the new sync would delete it.
+	 *
+	 * @return true|\WP_Error
+	 */
+	public function connect_wipe() {
+		$lease = $this->connect_wipe_lock();
+
+		if ( false === $lease ) {
+			return new \WP_Error( 'connect_wipe_busy', __( 'Your previous hosted knowledge base is being deleted. Try again in a minute.', 'hyve-lite' ) );
+		}
+
+		try {
+			// Another request may have settled it since this one read it.
+			wp_cache_delete( self::CONNECT_WIPE_OPTION, 'options' );
+			wp_cache_delete( 'notoptions', 'options' );
+			$state = get_option( self::CONNECT_WIPE_OPTION );
+
+			if ( ! is_array( $state ) ) {
+				return true;
+			}
+
+			$deleted = Hyve_Connect::instance()->kb_delete_all();
+
+			if ( is_wp_error( $deleted ) ) {
+				$attempts = (int) ( $state['attempts'] ?? 0 ) + 1;
+
+				update_option( self::CONNECT_WIPE_OPTION, [ 'attempts' => $attempts ], false );
+				wp_clear_scheduled_hook( self::CONNECT_WIPE_HOOK );
+				wp_schedule_single_event( time() + (int) min( DAY_IN_SECONDS, 5 * MINUTE_IN_SECONDS * ( 2 ** min( $attempts, 10 ) ) ), self::CONNECT_WIPE_HOOK );
+
+				return $deleted;
+			}
+
+			delete_option( self::CONNECT_WIPE_OPTION );
+			delete_option( self::CONNECT_DELETE_OPTION );
+			wp_clear_scheduled_hook( self::CONNECT_WIPE_HOOK );
+			wp_clear_scheduled_hook( self::CONNECT_DELETE_HOOK );
+			Hyve_Connect::flush_stats();
+
+			return true;
+		} finally {
+			$this->connect_wipe_unlock( $lease );
+		}
+	}
+
+	/**
+	 * Retry the pending hosted wipe while self-hosted. Turning Connect on
+	 * again wipes first instead.
+	 *
+	 * @return void
+	 */
+	public function connect_run_wipe() {
+		if ( ! $this->connect_wipe_pending() || Hyve_Connect::is_active() ) {
+			return;
+		}
+
+		$wiped = $this->connect_wipe();
+
+		// Another request is wiping: check again once it is done.
+		if ( is_wp_error( $wiped ) && 'connect_wipe_busy' === $wiped->get_error_code() && ! wp_next_scheduled( self::CONNECT_WIPE_HOOK ) ) {
+			wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::CONNECT_WIPE_HOOK );
+		}
+	}
+
+	/**
+	 * Schedule the wipe retry again when a pending wipe has none, e.g. after
+	 * the request running it died.
+	 *
+	 * @return void
+	 */
+	private function connect_wipe_watchdog() {
+		if ( $this->connect_wipe_pending() && ! Hyve_Connect::is_active() && ! wp_next_scheduled( self::CONNECT_WIPE_HOOK ) ) {
+			wp_schedule_single_event( time(), self::CONNECT_WIPE_HOOK );
+		}
+	}
+
+	/**
+	 * Claim the wipe lease, taking over an abandoned one.
+	 *
+	 * @return string|false The lease, or false while another request holds it.
+	 */
+	private function connect_wipe_lock() {
+		global $wpdb;
+
+		wp_cache_delete( self::CONNECT_WIPE_LOCK, 'options' );
+		$held = get_option( self::CONNECT_WIPE_LOCK );
+
+		if ( is_string( $held ) && (int) $held < time() - self::CONNECT_WIPE_LOCK_TTL ) {
+			$this->connect_wipe_unlock( $held );
+		}
+
+		$lease = time() . ':' . wp_generate_uuid4();
+		// add_option() can overwrite a concurrent insert through ON DUPLICATE KEY UPDATE.
+		$claimed = $wpdb->query( $wpdb->prepare( "INSERT IGNORE INTO $wpdb->options (option_name, option_value, autoload) VALUES (%s, %s, 'no')", self::CONNECT_WIPE_LOCK, $lease ) );
+		wp_cache_delete( self::CONNECT_WIPE_LOCK, 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
+
+		return 1 === $claimed ? $lease : false;
+	}
+
+	/**
+	 * Release a wipe lease, only if it is still the one stored.
+	 *
+	 * @param string $lease The lease.
+	 *
+	 * @return void
+	 */
+	private function connect_wipe_unlock( $lease ) {
+		global $wpdb;
+
+		$wpdb->query( $wpdb->prepare( "DELETE FROM $wpdb->options WHERE option_name = %s AND option_value = %s", self::CONNECT_WIPE_LOCK, $lease ) );
+		wp_cache_delete( self::CONNECT_WIPE_LOCK, 'options' );
 	}
 
 	/**
@@ -2572,13 +2837,16 @@ class DB_Table {
 	 * @return array<array{id: int, hash: string}>
 	 */
 	public function connect_local_manifest() {
+		// An unpublished source is left out, so reconcile deletes its hosted copy.
 		$post_ids = $this->connect_source_ids(
 			[
 				[
 					'key'     => '_hyve_added',
 					'compare' => 'EXISTS',
 				],
-			]
+			],
+			-1,
+			self::CONNECT_SOURCE_STATUSES
 		);
 
 		$manifest = [];
@@ -2967,6 +3235,9 @@ class DB_Table {
 	 * @return void
 	 */
 	public function update_posts() {
+		$this->withdraw_unpublished_sources();
+		$this->connect_wipe_watchdog();
+
 		$connect = Hyve_Connect::is_active();
 
 		// A paused or blocked sync holds edits back too; resuming it re-runs this.
@@ -2975,8 +3246,8 @@ class DB_Table {
 		}
 
 		$args = [
-			'post_type'      => 'any',
-			'post_status'    => [ 'publish', 'private' ],
+			'post_type'      => self::tracked_post_types(),
+			'post_status'    => self::INDEXABLE_STATUSES,
 			'posts_per_page' => 5,
 			'fields'         => 'ids',
 			'meta_query'     => [
@@ -3198,6 +3469,179 @@ class DB_Table {
 		update_post_meta( $post_id, '_hyve_needs_update', 1 );
 
 		return true;
+	}
+
+	/**
+	 * Whether a post status may stay indexed.
+	 *
+	 * @param string $status Post status.
+	 *
+	 * @return bool
+	 */
+	public static function is_indexable_status( $status ) {
+		return in_array( $status, self::INDEXABLE_STATUSES, true );
+	}
+
+	/**
+	 * Whether a post type's sources follow their post status. Attachments
+	 * inherit their parent's status, and `hyve_docs` entries are managed by
+	 * the ingest pipeline and always published.
+	 *
+	 * @param string $post_type Post type.
+	 *
+	 * @return bool
+	 */
+	public static function tracks_status( $post_type ) {
+		return ! in_array( $post_type, [ 'attachment', 'hyve_docs' ], true );
+	}
+
+	/**
+	 * Post types whose sources follow their post status.
+	 *
+	 * @return array<int, string>
+	 */
+	private static function tracked_post_types() {
+		return array_values( array_filter( get_post_types(), [ self::class, 'tracks_status' ] ) );
+	}
+
+	/**
+	 * Remove sources that stopped being published from the knowledge base:
+	 * their chunks, Qdrant points or hosted copy. Each is marked so it is
+	 * indexed again when it is published again.
+	 *
+	 * @param array<int> $post_ids Source post IDs.
+	 *
+	 * @return void
+	 */
+	public function withdraw_sources( array $post_ids ) {
+		$post_ids = array_values( array_unique( array_filter( array_map( 'intval', $post_ids ) ) ) );
+
+		if ( empty( $post_ids ) ) {
+			return;
+		}
+
+		foreach ( $post_ids as $post_id ) {
+			// The flag goes first: queue workers and uploads check it.
+			delete_post_meta( $post_id, '_hyve_added' );
+			update_post_meta( $post_id, '_hyve_withdrawn', 1 );
+
+			foreach ( [ '_hyve_needs_update', '_hyve_connect_update_attempts', '_hyve_processing_error', '_hyve_moderation_failed', '_hyve_moderation_review', '_hyve_post_processing' ] as $key ) {
+				delete_post_meta( $post_id, $key );
+			}
+
+			$this->connect_forget_sync( $post_id );
+			$this->delete_by_post_id( $post_id );
+		}
+
+		if ( Hyve_Connect::is_active() ) {
+			$this->connect_delete_source( $post_ids );
+			$this->connect_requeue_restored( $post_ids );
+			return;
+		}
+
+		if ( ! Qdrant_API::is_active() ) {
+			return;
+		}
+
+		// A point a failed delete leaves behind is never served: chat only
+		// uses Qdrant results that are still local chunks.
+		foreach ( $post_ids as $post_id ) {
+			Qdrant_API::instance()->delete_point( $post_id );
+		}
+	}
+
+	/**
+	 * Whether a source may stay indexed, read fresh from the database.
+	 *
+	 * @param int $post_id Source post ID.
+	 *
+	 * @return bool
+	 */
+	public static function source_is_public( $post_id ) {
+		clean_post_cache( $post_id );
+
+		return ! self::tracks_status( (string) get_post_type( $post_id ) ) || self::is_indexable_status( (string) get_post_status( $post_id ) );
+	}
+
+	/**
+	 * Whether a source is still in the knowledge base, read fresh from the
+	 * database: another request may have removed it.
+	 *
+	 * @param int $post_id Source post ID.
+	 *
+	 * @return bool
+	 */
+	private function connect_still_added( $post_id ) {
+		wp_cache_delete( $post_id, 'post_meta' );
+
+		return '' !== (string) get_post_meta( $post_id, '_hyve_added', true );
+	}
+
+	/**
+	 * Index a withdrawn source again once it is published again, through
+	 * the update cron like an edit.
+	 *
+	 * @param int $post_id Source post ID.
+	 *
+	 * @return void
+	 */
+	public function restore_source( $post_id ) {
+		if ( ! delete_post_meta( $post_id, '_hyve_withdrawn' ) ) {
+			return;
+		}
+
+		update_post_meta( $post_id, '_hyve_added', 1 );
+		update_post_meta( $post_id, '_hyve_needs_update', 1 );
+		wp_schedule_single_event( time(), 'hyve_update_posts' );
+	}
+
+	/**
+	 * Withdraw a batch of indexed sources that are no longer published:
+	 * ones unpublished before withdrawal existed, by a path that skips the
+	 * status hooks, or during an upload that marked them indexed again.
+	 * Continues in the background while more remain.
+	 *
+	 * @return void
+	 */
+	public function withdraw_unpublished_sources() {
+		$post_ids = get_posts(
+			[
+				'post_type'      => self::tracked_post_types(),
+				'post_status'    => array_values( array_diff( get_post_stati(), self::INDEXABLE_STATUSES, [ 'inherit', 'auto-draft' ] ) ),
+				'fields'         => 'ids',
+				'posts_per_page' => self::WITHDRAW_BATCH,
+				'orderby'        => 'ID',
+				'order'          => 'ASC',
+				'no_found_rows'  => true,
+				'meta_query'     => [ // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_query -- cron batch, not a hot path.
+					[
+						'key'     => '_hyve_added',
+						'compare' => 'EXISTS',
+					],
+				],
+			]
+		);
+
+		// Read the status again: a post published since the query keeps its source.
+		$stale = array_filter(
+			$post_ids,
+			function ( $post_id ) {
+				return ! self::source_is_public( $post_id );
+			}
+		);
+
+		$this->withdraw_sources( $stale );
+
+		// Published while it was withdrawn: its publish hook found nothing to restore.
+		foreach ( $stale as $post_id ) {
+			if ( self::source_is_public( $post_id ) ) {
+				$this->restore_source( $post_id );
+			}
+		}
+
+		if ( count( $post_ids ) === self::WITHDRAW_BATCH ) {
+			wp_schedule_single_event( time() + 10, self::WITHDRAW_HOOK );
+		}
 	}
 
 	/**

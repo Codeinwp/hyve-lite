@@ -846,6 +846,30 @@ class API extends BaseAPI {
 			}
 		}
 
+		// A hosted copy an earlier disconnect could not delete goes first, or
+		// chat would serve content removed while self-hosted.
+		// Checked whatever the stored mode: a save prepared before a Clear landed
+		// still has Connect on.
+		$hosted_wiped = false;
+
+		if ( Hyve_Connect::MODE_CONNECT === $mode && $this->table->connect_wipe_pending() ) {
+			$wiped = $this->table->connect_wipe();
+
+			if ( is_wp_error( $wiped ) ) {
+				if ( 'connect_wipe_busy' === $wiped->get_error_code() ) {
+					$message = $wiped->get_error_message();
+				} elseif ( $this->connect_is_unreachable( $wiped ) ) {
+					$message = __( "Your previous hosted knowledge base still has to be deleted, and Hyve Connect can't be reached to do it. Try again in a few minutes.", 'hyve-lite' );
+				} else {
+					$message = Hyve_Connect::user_message( $wiped );
+				}
+
+				return $this->settings_response( [ 'error' => $message ] );
+			}
+
+			$hosted_wiped = true;
+		}
+
 		if ( ! Encryption::has_key_changed() && ! Encryption::ensure_key_check() ) {
 			return $this->settings_response( [ 'error' => __( 'Unable to prepare encryption for connection credentials.', 'hyve-lite' ) ] );
 		}
@@ -859,7 +883,7 @@ class API extends BaseAPI {
 		// Switching into Connect: push any existing self-hosted content up to the
 		// platform so the site does not start with an empty hosted KB. Runs on a
 		// cron batch; fresh/empty sites are a no-op.
-		if ( Hyve_Connect::MODE_CONNECT === $mode && Hyve_Connect::MODE_CONNECT !== $prev_mode ) {
+		if ( Hyve_Connect::MODE_CONNECT === $mode && ( Hyve_Connect::MODE_CONNECT !== $prev_mode || $hosted_wiped ) ) {
 			Hyve_Connect::flush_stats();
 			$this->table->connect_start_sync();
 		}
@@ -1438,6 +1462,7 @@ class API extends BaseAPI {
 		$this->table->delete_by_post_id( $id );
 
 		delete_post_meta( $id, '_hyve_added' );
+		delete_post_meta( $id, '_hyve_withdrawn' );
 		delete_post_meta( $id, '_hyve_needs_update' );
 		delete_post_meta( $id, '_hyve_connect_update_attempts' );
 		delete_post_meta( $id, '_hyve_moderation_failed' );
@@ -1639,40 +1664,49 @@ class API extends BaseAPI {
 			return rest_ensure_response( [ 'error' => $blocked ] );
 		}
 
+		// Paused while the hosted copy is read and deleted; a refused disconnect resumes it.
+		$sync_at = wp_next_scheduled( DB_Table::CONNECT_SYNC_HOOK );
 		wp_clear_scheduled_hook( DB_Table::CONNECT_SYNC_HOOK );
 
-		wp_clear_scheduled_hook( DB_Table::CONNECT_DELETE_HOOK );
-		delete_option( DB_Table::CONNECT_DELETE_OPTION );
+		$refuse = static function ( $message ) use ( $sync_at ) {
+			if ( false !== $sync_at ) {
+				wp_schedule_single_event( $sync_at, DB_Table::CONNECT_SYNC_HOOK );
+			}
 
-		// Best-effort so an unreachable service cannot trap the site.
-		$warning     = '';
-		$keep_hosted = false;
+			return rest_ensure_response( [ 'error' => $message ] );
+		};
 
+		// Import needs the platform; without it the site stays connected.
 		if ( 'import' === $mode ) {
 			$imported = $this->connect_import();
 
 			if ( is_wp_error( $imported ) ) {
-				if ( ! $this->connect_is_unreachable( $imported ) ) {
-					return rest_ensure_response( [ 'error' => Hyve_Connect::user_message( $imported ) ] );
-				}
-
-				// Keep the hosted copy; deleting loses unimported content.
-				$warning     = Hyve_Connect::user_message( $imported );
-				$keep_hosted = true;
+				return $refuse(
+					$this->connect_is_unreachable( $imported )
+						? __( "Hyve Connect can't be reached, so your content can't be imported right now. Try again later, or choose to clear your knowledge base to disconnect now.", 'hyve-lite' )
+						: Hyve_Connect::user_message( $imported )
+				);
 			}
 		}
 
-		if ( ! $keep_hosted ) {
-			$deleted = Hyve_Connect::instance()->kb_delete_all();
+		// Best-effort so an unreachable service cannot trap the site; a wipe
+		// that could not run is retried.
+		$wipe_pending = false;
+		$deleted      = Hyve_Connect::instance()->kb_delete_all();
 
-			if ( is_wp_error( $deleted ) ) {
-				if ( ! $this->connect_is_unreachable( $deleted ) ) {
-					return rest_ensure_response( [ 'error' => Hyve_Connect::user_message( $deleted ) ] );
-				}
-
-				$warning = '' !== $warning ? $warning : Hyve_Connect::user_message( $deleted );
+		if ( is_wp_error( $deleted ) ) {
+			if ( ! $this->connect_is_unreachable( $deleted ) ) {
+				return $refuse( Hyve_Connect::user_message( $deleted ) );
 			}
+
+			// Recorded before the mode flips, so a re-enable always sees it.
+			$wipe_pending = true;
+			$this->table->connect_mark_wipe_pending();
 		}
+
+		// The wipe, done or pending, covers every queued per-source delete.
+		wp_clear_scheduled_hook( DB_Table::CONNECT_DELETE_HOOK );
+		delete_option( DB_Table::CONNECT_DELETE_OPTION );
 
 		// Leave Connect before cleanup, else before_delete_post deletes each source.
 		// Patch the stored option so credentials stay encrypted as saved.
@@ -1685,7 +1719,7 @@ class API extends BaseAPI {
 		if ( 'clear' === $mode ) {
 			// Nothing indexed anywhere now: drop local bookkeeping too.
 			$this->connect_clear_local();
-		} elseif ( ! $keep_hosted ) {
+		} else {
 			// Drop sources that never reached the platform.
 			$this->connect_drop_unsynced();
 
@@ -1703,11 +1737,16 @@ class API extends BaseAPI {
 		delete_option( DB_Table::CONNECT_SYNC_OPTION );
 		Hyve_Connect::flush_stats();
 
+		if ( ! $wipe_pending ) {
+			return rest_ensure_response( true );
+		}
+
 		return rest_ensure_response(
-			'' !== $warning ? [
-				'success' => true,
-				'warning' => $warning,
-			] : true 
+			[
+				'success'     => true,
+				'warning'     => __( "Hyve Connect couldn't be reached, so your hosted knowledge base isn't deleted yet. Hyve keeps trying and deletes it as soon as Hyve Connect is reachable.", 'hyve-lite' ),
+				'wipePending' => true,
+			]
 		);
 	}
 
@@ -1760,60 +1799,71 @@ class API extends BaseAPI {
 			return false === $slash ? $model : substr( $model, $slash + 1 );
 		};
 
-		do {
-			$batch = $client->kb_export( $cursor, 50 );
+		try {
+			do {
+				$batch = $client->kb_export( $cursor, 50 );
 
-			if ( is_wp_error( $batch ) ) {
-				return $batch;
-			}
-
-			// The export vectors are only reusable if they share the local
-			// embedding space; importing a different model's vectors would make
-			// local search return garbage, so reject it (the user can "clear").
-			$model = isset( $batch['model'] ) ? (string) $batch['model'] : '';
-
-			if ( '' !== $model && $model_base( $model ) !== $model_base( OpenAI::EMBEDDING_MODEL ) ) {
-				return new \WP_Error(
-					'connect_import_model_mismatch',
-					__( 'The hosted content was indexed with a different embedding model and cannot be imported.', 'hyve-lite' )
-				);
-			}
-
-			$items = isset( $batch['items'] ) && is_array( $batch['items'] ) ? $batch['items'] : [];
-
-			foreach ( $items as $item ) {
-				$post_id = (int) ( $item['id'] ?? 0 );
-
-				// A source whose local post is gone would import as an unreachable
-				// ghost chunk (nothing to manage or display it): skip it.
-				if ( 0 === $post_id || false === get_post_status( $post_id ) ) {
-					continue;
+				if ( is_wp_error( $batch ) ) {
+					return $batch;
 				}
 
-				// Idempotent per post: clear any rows left by an earlier failed
-				// import once, before appending this run's chunks, so a retried
-				// disconnect never duplicates the knowledge base.
-				if ( ! isset( $seen[ $post_id ] ) ) {
+				// The export vectors are only reusable if they share the local
+				// embedding space; importing a different model's vectors would make
+				// local search return garbage, so reject it (the user can "clear").
+				$model = isset( $batch['model'] ) ? (string) $batch['model'] : '';
+
+				if ( '' !== $model && $model_base( $model ) !== $model_base( OpenAI::EMBEDDING_MODEL ) ) {
+					return new \WP_Error(
+						'connect_import_model_mismatch',
+						__( 'The hosted content was indexed with a different embedding model and cannot be imported.', 'hyve-lite' )
+					);
+				}
+
+				$items = isset( $batch['items'] ) && is_array( $batch['items'] ) ? $batch['items'] : [];
+
+				foreach ( $items as $item ) {
+					$post_id = (int) ( $item['id'] ?? 0 );
+
+					// A source whose local post is gone would import as an unreachable
+					// ghost chunk (nothing to manage or display it): skip it.
+					if ( 0 === $post_id || false === get_post_status( $post_id ) ) {
+						continue;
+					}
+
+					// Idempotent per post: clear any rows left by an earlier failed
+					// import once, before appending this run's chunks, so a retried
+					// disconnect never duplicates the knowledge base.
+					if ( ! isset( $seen[ $post_id ] ) ) {
+						$this->table->delete_by_post_id( $post_id );
+						$seen[ $post_id ] = true;
+					}
+
+					$this->table->insert(
+						[
+							'post_id'         => $post_id,
+							'post_title'      => get_the_title( $post_id ),
+							'post_content'    => (string) ( $item['content'] ?? '' ),
+							'embedding_model' => OpenAI::EMBEDDING_MODEL,
+							'token_count'     => (int) ( $item['token_count'] ?? 0 ),
+							'embeddings'      => wp_json_encode( $item['embedding'] ?? [] ),
+							'post_status'     => 'processed',
+							'storage'         => 'WordPress',
+						]
+					);
+				}
+
+				$cursor = $batch['next_cursor'] ?? null;
+			} while ( ! empty( $cursor ) );
+		} finally {
+			// Read fresh on every exit, a failed page included: a source unpublished
+			// before or during the import, whose hosted delete may still be queued,
+			// stays out.
+			foreach ( array_keys( $seen ) as $post_id ) {
+				if ( ! DB_Table::source_is_public( $post_id ) || get_post_meta( $post_id, '_hyve_withdrawn', true ) ) {
 					$this->table->delete_by_post_id( $post_id );
-					$seen[ $post_id ] = true;
 				}
-
-				$this->table->insert(
-					[
-						'post_id'         => $post_id,
-						'post_title'      => get_the_title( $post_id ),
-						'post_content'    => (string) ( $item['content'] ?? '' ),
-						'embedding_model' => OpenAI::EMBEDDING_MODEL,
-						'token_count'     => (int) ( $item['token_count'] ?? 0 ),
-						'embeddings'      => wp_json_encode( $item['embedding'] ?? [] ),
-						'post_status'     => 'processed',
-						'storage'         => 'WordPress',
-					]
-				);
 			}
-
-			$cursor = $batch['next_cursor'] ?? null;
-		} while ( ! empty( $cursor ) );
+		}
 
 		return true;
 	}
@@ -1866,10 +1916,15 @@ class API extends BaseAPI {
 			],
 			true
 		);
+
+		// An unpublished source must not come back when it is published again.
+		delete_post_meta_by_key( '_hyve_withdrawn' );
 	}
 
 	/**
-	 * Forget every indexed source matching a meta query (disconnect cleanup).
+	 * Forget every indexed source matching a meta query (disconnect cleanup),
+	 * of every type and status: the picker offers types hidden from search,
+	 * and the sweep may not have reached a trashed source yet.
 	 *
 	 * @param array<int, array<string, mixed>> $meta_query    A meta_query clause list.
 	 * @param bool                             $delete_chunks Also delete each source's local chunk rows.
@@ -1877,7 +1932,9 @@ class API extends BaseAPI {
 	 * @return void
 	 */
 	private function connect_forget_sources( array $meta_query, $delete_chunks = false ) {
-		foreach ( $this->table->connect_source_ids( $meta_query ) as $post_id ) {
+		$types = array_values( array_unique( array_merge( array_values( get_post_types() ), [ 'hyve_docs' ] ) ) );
+
+		foreach ( $this->table->connect_source_ids( $meta_query, -1, array_values( get_post_stati() ), $types ) as $post_id ) {
 			$this->connect_forget_source( (int) $post_id, $delete_chunks );
 		}
 	}

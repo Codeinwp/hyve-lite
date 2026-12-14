@@ -60,6 +60,9 @@ class Main {
 		add_filter( 'user_has_cap', [ $this, 'grant_message_capabilities' ] );
 		add_action( 'save_post', [ $this, 'update_meta' ], 10, 3 );
 		add_action( 'before_delete_post', [ $this, 'delete_post' ] );
+		add_action( 'transition_post_status', [ $this, 'update_status' ], 10, 3 );
+		add_action( DB_Table::WITHDRAW_HOOK, [ $this->table, 'withdraw_unpublished_sources' ] );
+		add_action( DB_Table::CONNECT_WIPE_HOOK, [ $this->table, 'connect_run_wipe' ] );
 		add_action( DB_Table::CONNECT_SYNC_HOOK, [ $this->table, 'connect_run_sync' ] );
 		add_action( DB_Table::CONNECT_DELETE_HOOK, [ $this->table, 'connect_run_deletes' ] );
 		add_action( DB_Table::CONNECT_RESUME_HOOK, [ $this->table, 'connect_maybe_resume_blocked' ] );
@@ -400,6 +403,7 @@ class Main {
 						'aiMode'            => Hyve_Connect::get_mode(),
 						'connect'           => Hyve_Connect::is_active() ? Hyve_Connect::instance()->stats() : null,
 						'connectSync'       => Hyve_Connect::is_active() ? $this->table->connect_sync_status() : null,
+						'hostedWipePending' => $this->table->connect_wipe_pending(),
 						'isQdrantActive'    => Qdrant_API::is_active(),
 						'assets'            => [
 							'images' => HYVE_LITE_URL . 'assets/images/',
@@ -1017,10 +1021,12 @@ class Main {
 		$action = 'add';
 		$class  = '';
 
-		if ( get_post_meta( $post->ID, '_hyve_added', true ) ) {
+		if ( get_post_meta( $post->ID, '_hyve_added', true ) || get_post_meta( $post->ID, '_hyve_withdrawn', true ) ) {
 			$label  = __( 'Remove from Hyve', 'hyve-lite' );
 			$action = 'delete';
 			$class  = 'button-link-delete';
+		} elseif ( ! DB_Table::is_indexable_status( $post->post_status ) ) {
+			return $actions;
 		}
 
 		$actions['add_to_hyve_knowledge_base'] = '<button type="button" data-action="' . $action . '" data-post-id="' . $post->ID . '" class="hyve-row-action-btn button-link ' . $class . '" aria-expanded="false">' . $label . '</button>';
@@ -1165,7 +1171,7 @@ class Main {
 		// The edited-since-indexing flag is for site content edited by
 		// people. Non-viewable types are the ingest pipeline's own entries
 		// (crawled pages, documents, custom data); it re-indexes them itself,
-		// and the update cron could never see them to clear the flag.
+		// and the update cron skips `hyve_docs`, so the flag would never clear.
 		if ( ! is_post_type_viewable( $post->post_type ) ) {
 			return;
 		}
@@ -1179,6 +1185,34 @@ class Main {
 		delete_post_meta( $post_id, '_hyve_moderation_review' );
 
 		wp_schedule_single_event( time(), 'hyve_update_posts' );
+	}
+
+	/**
+	 * Withdraw an indexed post that stops being published or private, and
+	 * index it again when it is published again. Runs before save_post, for
+	 * every path that changes the status (Quick Edit and bulk edit included).
+	 *
+	 * @param string   $new_status New post status.
+	 * @param string   $old_status Previous post status.
+	 * @param \WP_Post $post       Post object.
+	 *
+	 * @return void
+	 */
+	public function update_status( $new_status, $old_status, $post ) {
+		if ( ! DB_Table::tracks_status( $post->post_type ) ) {
+			return;
+		}
+
+		if ( DB_Table::is_indexable_status( $new_status ) ) {
+			if ( get_post_meta( $post->ID, '_hyve_withdrawn', true ) ) {
+				$this->table->restore_source( $post->ID );
+			}
+			return;
+		}
+
+		if ( get_post_meta( $post->ID, '_hyve_added', true ) ) {
+			$this->table->withdraw_sources( [ $post->ID ] );
+		}
 	}
 
 	/**

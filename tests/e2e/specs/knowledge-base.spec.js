@@ -1115,4 +1115,40 @@ test.describe( 'Knowledge Base', () => {
 			page.getByRole( 'button', { name: 'Override moderation' } )
 		).toBeVisible();
 	} );
+
+	test( 'the posts screen offers Add to Hyve only for published or private posts', async ( {
+		page,
+		admin,
+		requestUtils,
+	} ) => {
+		const published = await requestUtils.createPost( {
+			title: 'Hyve row action published',
+			status: 'publish',
+		} );
+		const draft = await requestUtils.createPost( {
+			title: 'Hyve row action draft',
+			status: 'draft',
+		} );
+
+		try {
+			await admin.visitAdminPage( 'edit.php' );
+
+			await expect(
+				page.locator(
+					`#post-${ published.id } .hyve-row-action-btn[data-action="add"]`
+				)
+			).toHaveCount( 1 );
+			await expect(
+				page.locator( `#post-${ draft.id } .hyve-row-action-btn` )
+			).toHaveCount( 0 );
+		} finally {
+			for ( const post of [ published, draft ] ) {
+				await requestUtils.rest( {
+					method: 'DELETE',
+					path: `/wp/v2/posts/${ post.id }`,
+					params: { force: true },
+				} );
+			}
+		}
+	} );
 } );
