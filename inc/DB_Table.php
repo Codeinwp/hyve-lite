@@ -866,15 +866,15 @@ class DB_Table {
 	 * @param string $to   The storage.
 	 * @param string $from The storage.
 	 * 
-	 * @return int
+	 * @return int|false Rows changed, or false on a database error.
 	 */
 	public function update_storage( $to, $from ) {
 		global $wpdb;
-		$wpdb->update( $this->table_name, [ 'storage' => $to ], [ 'storage' => $from ], [ '%s' ], [ '%s' ] );
+		$updated = $wpdb->update( $this->table_name, [ 'storage' => $to ], [ 'storage' => $from ], [ '%s' ], [ '%s' ] );
 		$this->delete_cache( 'entries' );
 		$this->delete_cache( 'entries_processed' );
 		$this->delete_cache( 'cached_embeddings' );
-		return $wpdb->rows_affected;
+		return $updated;
 	}
 
 	/**

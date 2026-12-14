@@ -899,6 +899,94 @@ class QdrantSiteScopeTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Fail the next storage UPDATE on the chunk table.
+	 *
+	 * @return callable The query filter, to remove.
+	 */
+	private function fail_storage_update() {
+		$fail = function ( $query ) {
+			return preg_match( '/^\s*UPDATE\s+`?\w*hyve`?\s+SET\s+`storage`/i', $query ) ? '' : $query;
+		};
+		add_filter( 'query', $fail );
+
+		return $fail;
+	}
+
+	/**
+	 * A reset whose storage UPDATE fails stays due: the next init reports
+	 * the error, and the next check resets and uploads every chunk.
+	 */
+	public function test_failed_storage_update_keeps_the_reset_due() {
+		$this->seed( 10, 'First.' );
+		$this->seed( 11, 'Second.' );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$this->server->collections = [];
+		$fail                      = $this->fail_storage_update();
+
+		try {
+			$this->assertWPError( $this->qdrant->init() );
+		} finally {
+			remove_filter( 'query', $fail );
+		}
+
+		$this->assertTrue( Qdrant_API::has_pending_migration() );
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'First.', 'Second.' ], $this->contents_of( get_site_url() ) );
+	}
+
+	/**
+	 * A URL change whose storage UPDATE fails is retried: the new URL is
+	 * only recorded once every row waits for the upload.
+	 */
+	public function test_failed_storage_update_retries_the_url_change() {
+		update_option( Qdrant_API::SITE, 'old-domain.test' );
+		$row = $this->seed( 5, 'Ours.' );
+		$this->point( 5, 'Ours.', 'https://old-domain.test' );
+		$fail = $this->fail_storage_update();
+
+		try {
+			Qdrant_API::has_pending_migration();
+		} finally {
+			remove_filter( 'query', $fail );
+		}
+
+		$this->assertSame( 'old-domain.test', get_option( Qdrant_API::SITE ) );
+
+		delete_option( Qdrant_API::UPGRADE_RETRY_AT );
+		$this->assertTrue( Qdrant_API::has_pending_migration() );
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'Ours.' ], $this->contents_of( get_site_url() ) );
+		$this->assertSame( 'Qdrant', $this->storage_of( $row ) );
+	}
+
+	/**
+	 * Overlapping saves for two clusters can record the other cluster's
+	 * connection while the saved endpoint is this one: the next check
+	 * resets this cluster and uploads every chunk to it.
+	 */
+	public function test_overlapping_saves_for_two_clusters_reset_the_saved_one() {
+		$this->seed( 10, 'First.' );
+		$this->seed( 11, 'Second.' );
+		$this->save_endpoint( 'https://qdrant.test' );
+		$this->server->collections = [];
+		$this->assertTrue( $this->qdrant->init() );
+
+		$other_server = new Hyve_Fake_Qdrant();
+		$other_client = new Qdrant_API( 'test-key', 'https://other-cluster.test' );
+		$other_server->attach( $other_client );
+		$this->assertTrue( $other_client->init() );
+		remove_action( Qdrant_API::MIGRATE_HOOK, [ $other_client, 'migrate_data' ] );
+
+		$this->assertTrue( Qdrant_API::has_pending_migration() );
+		$this->qdrant->migrate_data();
+
+		$this->assertSame( [ 'First.', 'Second.' ], $this->contents_of( get_site_url() ) );
+		$this->assertFalse( Qdrant_API::has_pending_migration() );
+	}
+
+	/**
 	 * An error stored by an earlier version, raw reply included, is shown
 	 * as fixed text in the migration status.
 	 */

@@ -270,27 +270,16 @@ class Qdrant_API {
 			return $payload_index;
 		}
 
-		// A fresh connection starts without markers, under a new identity, so
-		// an import still finishing for the old one cannot write one later.
 		// Its points are replaced from the local table: sources deleted while
 		// Qdrant was inactive must not come back, and a new cluster lacks the
 		// old one's, also when the endpoint changes while connected. Re-saving
 		// settings on a live connection to the same cluster keeps all of it.
 		if ( $fresh ) {
-			$cleared = $this->delete_site_points();
+			$reset = $this->reset();
 
-			if ( true !== $cleared ) {
-				return is_wp_error( $cleared ) ? $cleared : new \WP_Error( 'collection_error', __( 'Qdrant did not confirm the clean-up.', 'hyve-lite' ) );
+			if ( is_wp_error( $reset ) ) {
+				return $reset;
 			}
-
-			// Before the reset: a worker for the old cluster that runs after it
-			// must not find its own target still recorded.
-			update_option( self::TARGET, $this->client_target(), false );
-			delete_post_meta_by_key( self::CURRENT_GENERATION );
-			update_option( self::CONNECTION, wp_generate_uuid4(), false );
-			DB_Table::instance()->update_storage( 'WordPress', 'Qdrant' );
-			update_option( self::SITE, self::site_key() );
-			self::set_reset_pending( $this->client_target(), false );
 		}
 
 		// Recorded only now: a failed switch keeps the old cluster and its state.
@@ -298,21 +287,7 @@ class Qdrant_API {
 		update_option( self::TARGET, $this->client_target(), false );
 		update_option( 'hyve_qdrant_status', 'active' );
 		delete_option( self::MIGRATE_RETRY_AT );
-
-		$existing_chunks = DB_Table::instance()->get_unmigrated_count();
-
-		if ( $existing_chunks > 0 ) {
-			update_option(
-				'hyve_qdrant_migration',
-				[
-					'total'       => $existing_chunks,
-					'current'     => 0,
-					'in_progress' => true,
-				]
-			);
-
-			self::schedule_migration();
-		}
+		self::start_migration();
 
 		return true;
 	}
@@ -1065,6 +1040,94 @@ class Qdrant_API {
 	}
 
 	/**
+	 * Replace this site's points on this cluster with every local chunk:
+	 * delete them, then start a new connection with every row waiting for
+	 * the migration. Due until every write is stored, so a failed one is
+	 * retried.
+	 *
+	 * @return true|\WP_Error
+	 */
+	private function reset() {
+		global $wpdb;
+
+		$target = $this->client_target();
+		$error  = new \WP_Error( 'qdrant_state_error', __( 'Hyve could not save the Qdrant connection state. Please try again.', 'hyve-lite' ) );
+
+		if ( ! self::set_reset_pending( $target, true ) ) {
+			return $error;
+		}
+
+		$cleared = $this->delete_site_points();
+
+		if ( true !== $cleared ) {
+			return is_wp_error( $cleared ) ? $cleared : new \WP_Error( 'collection_error', __( 'Qdrant did not confirm the clean-up.', 'hyve-lite' ) );
+		}
+
+		// Target first: a worker for the old cluster must not find its own
+		// target still recorded. Then no markers and a new identity, so an
+		// import still finishing for the old connection cannot write one.
+		if ( ! self::store( self::TARGET, $target ) ) {
+			return $error;
+		}
+
+		delete_post_meta_by_key( self::CURRENT_GENERATION );
+
+		$markers = (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM $wpdb->postmeta WHERE meta_key = %s", self::CURRENT_GENERATION ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Must see the delete.
+
+		if ( 0 !== $markers || ! self::store( self::CONNECTION, wp_generate_uuid4() ) || false === DB_Table::instance()->update_storage( 'WordPress', 'Qdrant' ) || ! self::store( self::SITE, self::site_key(), null ) ) {
+			return $error;
+		}
+
+		self::set_reset_pending( $target, false );
+
+		return true;
+	}
+
+	/**
+	 * Write an option and confirm it is stored, past a stale cache.
+	 *
+	 * @param string    $name     Option name.
+	 * @param string    $value    Value.
+	 * @param bool|null $autoload Autoload.
+	 *
+	 * @return bool
+	 */
+	private static function store( $name, $value, $autoload = false ) {
+		update_option( $name, $value, $autoload );
+
+		if ( self::fresh_option( $name ) !== $value ) {
+			wp_cache_delete( $name, 'options' );
+			wp_cache_delete( 'alloptions', 'options' );
+			wp_cache_delete( 'notoptions', 'options' );
+			update_option( $name, $value, $autoload );
+		}
+
+		return self::fresh_option( $name ) === $value;
+	}
+
+	/**
+	 * Show the migration of every row not yet in Qdrant, and schedule it.
+	 *
+	 * @return void
+	 */
+	private static function start_migration() {
+		$total = DB_Table::instance()->get_unmigrated_count();
+
+		if ( $total > 0 ) {
+			update_option(
+				'hyve_qdrant_migration',
+				[
+					'total'       => $total,
+					'current'     => 0,
+					'in_progress' => true,
+				]
+			);
+
+			self::schedule_migration();
+		}
+	}
+
+	/**
 	 * Whether a cluster's reset is still due.
 	 *
 	 * @param string $target Cluster.
@@ -1087,12 +1150,18 @@ class Qdrant_API {
 		$name = self::RESET_PENDING . md5( $target );
 
 		if ( $due ) {
-			update_option( $name, '1', false );
-		} else {
+			return self::store( $name, '1' );
+		}
+
+		delete_option( $name );
+
+		if ( self::reset_pending( $target ) ) {
+			wp_cache_delete( $name, 'options' );
+			wp_cache_delete( 'notoptions', 'options' );
 			delete_option( $name );
 		}
 
-		return self::reset_pending( $target ) === $due;
+		return ! self::reset_pending( $target );
 	}
 
 	/**
@@ -1167,24 +1236,43 @@ class Qdrant_API {
 	 * Points under an old URL are left alone: on a staging copy they are
 	 * the production site's, and search no longer matches them.
 	 *
+	 * Also resets the saved cluster when the connection state is another
+	 * cluster's (overlapping settings saves) or its reset did not finish.
+	 *
 	 * @since 2.1.0
 	 *
 	 * @return void
 	 */
 	private static function check_site() {
+		$qdrant  = self::instance();
+		$target  = $qdrant->client_target();
 		$stored  = (string) get_option( self::SITE, '' );
 		$current = self::site_key();
+		$reset   = '' !== $target && ( ! in_array( self::fresh_option( self::TARGET ), [ '', $target ], true ) || self::reset_pending( $target ) );
 
-		if ( $stored === $current ) {
+		if ( ! $reset && $stored === $current ) {
+			return;
+		}
+
+		if ( (int) get_option( self::UPGRADE_RETRY_AT, 0 ) > time() ) {
+			return;
+		}
+
+		if ( $reset ) {
+			$schema = $qdrant->ensure_schema();
+			$result = is_wp_error( $schema ) ? $schema : $qdrant->reset();
+
+			if ( is_wp_error( $result ) ) {
+				update_option( self::UPGRADE_RETRY_AT, time() + self::MIGRATE_RETRY_DELAY, false );
+				return;
+			}
+
+			self::start_migration();
 			return;
 		}
 
 		if ( '' === $stored ) {
-			if ( (int) get_option( self::UPGRADE_RETRY_AT, 0 ) > time() ) {
-				return;
-			}
-
-			$count = self::instance()->count_site_points();
+			$count = $qdrant->count_site_points();
 
 			if ( is_wp_error( $count ) ) {
 				update_option( self::UPGRADE_RETRY_AT, time() + self::MIGRATE_RETRY_DELAY, false );
@@ -1197,24 +1285,14 @@ class Qdrant_API {
 			}
 		}
 
-		update_option( self::SITE, $current );
-		// A new identity, so a batch still uploading under the old URL does not mark its rows.
-		update_option( self::CONNECTION, wp_generate_uuid4(), false );
-		DB_Table::instance()->update_storage( 'WordPress', 'Qdrant' );
-
-		$total = DB_Table::instance()->get_unmigrated_count();
-
-		if ( $total > 0 ) {
-			update_option(
-				'hyve_qdrant_migration',
-				[
-					'total'       => $total,
-					'current'     => 0,
-					'in_progress' => true,
-				]
-			);
-			self::schedule_migration();
+		// A new identity, so a batch still uploading under the old URL does
+		// not mark its rows. The URL last, so a failed write is retried.
+		if ( ! self::store( self::CONNECTION, wp_generate_uuid4() ) || false === DB_Table::instance()->update_storage( 'WordPress', 'Qdrant' ) || ! self::store( self::SITE, $current, null ) ) {
+			update_option( self::UPGRADE_RETRY_AT, time() + self::MIGRATE_RETRY_DELAY, false );
+			return;
 		}
+
+		self::start_migration();
 	}
 
 	/**
