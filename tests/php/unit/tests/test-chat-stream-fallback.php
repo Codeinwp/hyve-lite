@@ -444,6 +444,7 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	public function test_fallback_after_a_failed_stream_retries_on_its_record() {
 		$token = $this->start_stream();
 
+		$this->assertIsArray( $this->claim_job( $token ) );
 		$this->stream_connect( $token, new WP_Error( 'connect_unavailable', 'Down.' ) );
 		update_option(
 			'hyve_settings',
@@ -552,10 +553,133 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	}
 
 	/**
-	 * The Connect stream records its turn and keeps the reply, unless the
-	 * widget's poll fallback claimed the turn first.
+	 * Take a stream's job and turn, as the stream request does before it
+	 * calls a model.
+	 *
+	 * @param string $token The stream token.
+	 *
+	 * @return array<string, mixed>|null
 	 */
-	public function test_connect_stream_records_unless_the_fallback_claimed_the_turn() {
+	private function claim_job( $token ) {
+		$claim = new ReflectionMethod( Stream::class, 'claim_job' );
+		$claim->setAccessible( true );
+
+		return $claim->invoke( new Stream(), $token );
+	}
+
+	/**
+	 * Count the model runs among the recorded requests.
+	 *
+	 * @return int
+	 */
+	private function model_runs() {
+		return count(
+			array_filter(
+				$this->requests,
+				function ( $url ) {
+					return false !== strpos( $url, '/responses' );
+				}
+			)
+		);
+	}
+
+	/**
+	 * A fallback that arrives while the stream's model request runs starts
+	 * no run of its own, on either provider, and is served the stream's reply.
+	 */
+	public function test_fallback_during_a_running_stream_starts_no_run() {
+		foreach ( [ Hyve_Connect::MODE_SELF, Hyve_Connect::MODE_CONNECT ] as $mode ) {
+			$token = $this->start_stream();
+
+			$this->assertIsArray( $this->claim_job( $token ) );
+
+			update_option(
+				'hyve_settings',
+				[
+					'ai_mode' => $mode,
+					'api_key' => 'sk-test',
+				]
+			);
+			$this->reset_openai();
+
+			$this->assertSame( $token, $this->fall_back( $token )['query_run'], $mode );
+			$this->assertSame( [ 'status' => 'in_progress' ], $this->poll( $token ) );
+			$this->assertSame( [], $this->requests, $mode );
+
+			API::keep_stream_reply( $token, $this->stream_reply() );
+
+			$this->assertSame( 'completed', $this->poll( $token )['status'] );
+
+			update_option(
+				'hyve_settings',
+				[
+					'ai_mode' => Hyve_Connect::MODE_SELF,
+					'api_key' => 'sk-test',
+				]
+			);
+			$this->reset_openai();
+		}
+	}
+
+	/**
+	 * A stream that took its job just before the fallback took the turn
+	 * runs no model: one model run answers the turn.
+	 */
+	public function test_stream_that_lost_the_turn_after_taking_its_job_runs_no_model() {
+		$token     = $this->start_stream();
+		$fell_back = false;
+
+		add_action(
+			'deleted_transient',
+			function ( $transient ) use ( $token, &$fell_back ) {
+				if ( ! $fell_back && 'hyve_stream_job_' . $token === $transient ) {
+					$fell_back = true;
+					$this->fall_back( $token );
+				}
+			}
+		);
+
+		$this->assertNull( $this->claim_job( $token ) );
+		$this->assertTrue( $fell_back );
+		$this->assertSame( 1, $this->model_runs() );
+		$this->assertFalse( get_transient( 'hyve_stream_reply_' . $token ) );
+	}
+
+	/**
+	 * A stream request after the fallback took the turn has no job to run.
+	 */
+	public function test_stream_after_the_fallback_has_no_job() {
+		$token = $this->start_stream();
+
+		$this->fall_back( $token );
+
+		$this->assertNull( $this->claim_job( $token ) );
+	}
+
+	/**
+	 * A stream renews its in-progress mark, so a waiting fallback keeps
+	 * waiting through a long turn but not after the stream stopped.
+	 */
+	public function test_stream_turn_hold_is_renewed() {
+		$token = $this->start_stream();
+
+		$this->assertIsArray( $this->claim_job( $token ) );
+
+		$timeout = (int) get_option( '_transient_timeout_hyve_stream_reply_' . $token );
+
+		$this->assertGreaterThan( time() + 2 * MINUTE_IN_SECONDS, $timeout );
+		$this->assertLessThanOrEqual( time() + 3 * MINUTE_IN_SECONDS, $timeout );
+
+		update_option( '_transient_timeout_hyve_stream_reply_' . $token, time() + 5 );
+		API::hold_stream_turn( $token, 'conv_visitor' );
+
+		$this->assertGreaterThan( time() + 2 * MINUTE_IN_SECONDS, (int) get_option( '_transient_timeout_hyve_stream_reply_' . $token ) );
+	}
+
+	/**
+	 * The Connect stream, which owns its turn, records it and keeps the reply.
+	 */
+	public function test_connect_stream_records_its_turn() {
 		$answer = [
 			'thread_id' => 'th-1',
 			'answered'  => true,
@@ -563,66 +687,41 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 		];
 
 		set_transient( 'hyve_stream_turn_TurnOwnedByStream0000000', 1, HOUR_IN_SECONDS );
+		API::claim_stream_turn( 'TurnOwnedByStream0000000', 'th-1' );
 
 		$this->assertStringContainsString( 'event: done', $this->stream_connect( 'TurnOwnedByStream0000000', $answer ) );
 		$this->assertSame( 1, (int) Threads::get_thread_count() );
 		$this->assertIsArray( get_transient( 'hyve_stream_reply_TurnOwnedByStream0000000' )['data'] );
-
-		// The fallback claimed this one first.
-		set_transient( 'hyve_stream_turn_TurnOwnedByFallback00000', 1, HOUR_IN_SECONDS );
-		API::claim_transient( 'hyve_stream_turn_TurnOwnedByFallback00000' );
-
-		$responses = did_action( 'hyve_chat_response' );
-
-		$this->assertStringContainsString( 'event: done', $this->stream_connect( 'TurnOwnedByFallback00000', $answer ) );
-		$this->assertSame( 1, (int) Threads::get_thread_count() );
-		$this->assertSame( $responses, did_action( 'hyve_chat_response' ) );
-		$this->assertFalse( get_transient( 'hyve_stream_reply_TurnOwnedByFallback00000' ) );
 	}
 
 	/**
-	 * A failed Connect stream records nothing: the widget falls back to
-	 * polling on the error event, and that turn records the message.
+	 * A failed Connect stream records the failure once and keeps the marker
+	 * the widget's fallback retries on.
 	 */
 	public function test_connect_stream_error_records_the_turn_once() {
 		set_transient( 'hyve_stream_turn_TurnWithError00000000000', 1, HOUR_IN_SECONDS );
+		API::claim_stream_turn( 'TurnWithError00000000000', 'th-1' );
 
 		$events = $this->stream_connect( 'TurnWithError00000000000', new WP_Error( 'connect_unavailable', 'Down.' ) );
 
 		$this->assertStringContainsString( 'event: error', $events );
 		$this->assertSame( 1, (int) Threads::get_thread_count() );
 		$this->assertTrue( get_transient( 'hyve_stream_reply_TurnWithError00000000000' )['data']['failed'] );
-
-		// The fallback claimed this one first and records it.
-		set_transient( 'hyve_stream_turn_ErrorAfterFallback000000', 1, HOUR_IN_SECONDS );
-		API::claim_transient( 'hyve_stream_turn_ErrorAfterFallback000000' );
-
-		$this->stream_connect( 'ErrorAfterFallback000000', new WP_Error( 'connect_unavailable', 'Down.' ) );
-
-		$this->assertSame( 1, (int) Threads::get_thread_count() );
-		$this->assertFalse( get_transient( 'hyve_stream_reply_ErrorAfterFallback000000' ) );
 	}
 
 	/**
 	 * A Connect stream ending on the site's fallback message (an empty knowledge
-	 * base) records its failure once and keeps that reply, unless the widget's
-	 * poll fallback claimed the turn.
+	 * base) records its failure once and keeps that reply.
 	 */
-	public function test_connect_stream_fallback_message_records_unless_claimed() {
+	public function test_connect_stream_fallback_message_records_once() {
 		set_transient( 'hyve_stream_turn_KbUnavailableOwned000000', 1, HOUR_IN_SECONDS );
+		API::claim_stream_turn( 'KbUnavailableOwned000000', 'th-1' );
 
 		$events = $this->stream_connect( 'KbUnavailableOwned000000', new WP_Error( 'kb_unavailable', 'Purged.' ) );
 
 		$this->assertStringContainsString( 'event: done', $events );
 		$this->assertSame( 1, (int) Threads::get_thread_count() );
 		$this->assertSame( 'No answer.', get_transient( 'hyve_stream_reply_KbUnavailableOwned000000' )['data']['message'] );
-
-		set_transient( 'hyve_stream_turn_KbUnavailableClaimed0000', 1, HOUR_IN_SECONDS );
-		API::claim_transient( 'hyve_stream_turn_KbUnavailableClaimed0000' );
-
-		$this->assertStringContainsString( 'event: done', $this->stream_connect( 'KbUnavailableClaimed0000', new WP_Error( 'kb_unavailable', 'Purged.' ) ) );
-		$this->assertSame( 1, (int) Threads::get_thread_count() );
-		$this->assertFalse( get_transient( 'hyve_stream_reply_KbUnavailableClaimed0000' ) );
 	}
 
 	/**

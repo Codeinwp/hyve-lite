@@ -173,6 +173,30 @@ class Stream {
 	}
 
 	/**
+	 * Take a stream job and its turn, so only one request runs a model for
+	 * the turn. Null when the job is gone, or when the widget's poll fallback
+	 * took the turn after this request took the job.
+	 *
+	 * @param string $token The stream token.
+	 *
+	 * @return array<string, mixed>|null
+	 */
+	private function claim_job( $token ) {
+		// Consumed so it cannot be replayed, even by a parallel request.
+		$job = '' !== $token ? API::claim_transient( 'hyve_stream_job_' . $token ) : null;
+
+		if ( ! is_array( $job ) ) {
+			return null;
+		}
+
+		// '' for a job queued before turns were claimed, which runs as before.
+		$turn      = ! empty( $job['turn'] ) ? $token : '';
+		$thread_id = isset( $job['thread_id'] ) ? (string) $job['thread_id'] : '';
+
+		return API::claim_stream_turn( $turn, $thread_id ) ? $job : null;
+	}
+
+	/**
 	 * Handle the streaming request.
 	 *
 	 * @return void
@@ -189,12 +213,17 @@ class Stream {
 			exit;
 		}
 
-		// Consume the job so it cannot be replayed, even by a parallel request.
-		$job = $token ? API::claim_transient( 'hyve_stream_job_' . $token ) : null;
+		$job = $this->claim_job( $token );
 
 		if ( ! is_array( $job ) ) {
 			status_header( 410 );
 			exit;
+		}
+
+		// The turn is this request's to answer now: finish it even when the
+		// widget stops waiting, so its poll fallback is served this reply.
+		if ( function_exists( 'ignore_user_abort' ) ) {
+			ignore_user_abort( true );
 		}
 
 		$thread_id       = isset( $job['thread_id'] ) ? $job['thread_id'] : '';
@@ -205,7 +234,7 @@ class Stream {
 		$source_post_ids = isset( $job['source_post_ids'] ) ? $job['source_post_ids'] : [];
 		$page            = isset( $job['page'] ) && is_array( $job['page'] ) ? $job['page'] : null;
 		$debug           = isset( $job['debug'] ) && is_array( $job['debug'] ) ? $job['debug'] : [];
-		// The turn the widget's poll fallback may claim; '' for a job queued before turns were claimed.
+		// The claimed turn; '' for a job queued before turns were claimed.
 		$turn = ! empty( $job['turn'] ) ? $token : '';
 
 		Main::add_labels_to_default_settings();
@@ -258,6 +287,10 @@ class Stream {
 			$raw         = '';
 			$sent        = 0;
 			$value_start = null;
+
+			if ( 0 < $i ) {
+				API::hold_stream_turn( $turn, $thread_id );
+			}
 
 			$result = OpenAI::instance()->stream_response( $items, $thread_id, $on_delta );
 
@@ -318,14 +351,6 @@ class Stream {
 			remove_filter( 'hyve_create_response_params', [ OpenAI::class, 'suppress_tools' ], 100 );
 		}
 
-		// The client already disconnected (it timed out on a buffering host and
-		// fell back to polling): the fallback records the turn. Only a hint, as
-		// connection_aborted() is refreshed on socket writes; the turn claim
-		// below is what keeps the turn recorded once.
-		if ( function_exists( 'connection_aborted' ) && connection_aborted() ) {
-			exit;
-		}
-
 		// Authoritative result: interpret the complete JSON exactly as the poll
 		// flow (get_chat) does, so the recorded message and the shown reply match.
 		$interpreted = OpenAI::interpret_chat_payload( $result['text'], $default_message );
@@ -367,11 +392,8 @@ class Stream {
 		// Record the turn once, now that the reply has landed: the user message
 		// (hyve_chat_request) then the reply (hyve_chat_response), preserving the
 		// poll flow's contract so logging and analytics are unaffected. Test chats
-		// from the admin live preview are never recorded, and a turn the widget's
-		// poll fallback claimed first is recorded there.
-		$owns = API::claim_stream_turn( $turn, $thread_id );
-
-		if ( ! $is_test && $owns ) {
+		// from the admin live preview are never recorded.
+		if ( ! $is_test ) {
 			$record_id = apply_filters( 'hyve_chat_request', $thread_id, $record_id, $message );
 		}
 
@@ -430,13 +452,11 @@ class Stream {
 
 		$payload['debug'] = API::finalize_chat_debug( $debug, $extra, $payload );
 
-		if ( $owns ) {
-			if ( ! $is_test ) {
-				do_action( 'hyve_chat_response', $result['id'], $thread_id, $message, $record_id, $payload, $final );
-			}
-
-			API::keep_stream_reply( $turn, $data );
+		if ( ! $is_test ) {
+			do_action( 'hyve_chat_response', $result['id'], $thread_id, $message, $record_id, $payload, $final );
 		}
+
+		API::keep_stream_reply( $turn, $data );
 
 		$this->send_event( 'done', $data );
 
@@ -537,9 +557,7 @@ class Stream {
 			}
 		}
 
-		$owns = API::claim_stream_turn( $token, $thread );
-
-		if ( ! $is_test && $owns ) {
+		if ( ! $is_test ) {
 			$record_id = apply_filters( 'hyve_chat_request', $thread, $record_id, $message );
 		}
 
@@ -580,24 +598,21 @@ class Stream {
 			$payload
 		);
 
-		if ( $owns ) {
-			if ( ! $is_test ) {
-				API::cache_question_vector( $message, isset( $result['question_embedding'] ) ? $result['question_embedding'] : null );
+		if ( ! $is_test ) {
+			API::cache_question_vector( $message, isset( $result['question_embedding'] ) ? $result['question_embedding'] : null );
 
-				do_action( 'hyve_chat_response', $thread, $thread, $message, $record_id, $payload, $final );
-			}
-
-			API::keep_stream_reply( $token, $data );
+			do_action( 'hyve_chat_response', $thread, $thread, $message, $record_id, $payload, $final );
 		}
+
+		API::keep_stream_reply( $token, $data );
 
 		$this->send_event( 'done', $data );
 	}
 
 	/**
-	 * Record a failed stream's turn once, unless the widget's poll fallback
-	 * claimed it. A fallback that comes after this retries on the same record
-	 * instead of recording the message again; without one (the connection
-	 * ended after text arrived) the turn is still recorded.
+	 * Record a failed stream's turn. A poll fallback retries it once on the
+	 * same record instead of recording the message again; without one (the
+	 * connection ended after text arrived) the turn is still recorded.
 	 *
 	 * @param string   $token     Stream turn token.
 	 * @param string   $thread_id Thread id.
@@ -610,10 +625,6 @@ class Stream {
 	 * @return void
 	 */
 	private function record_failed_stream( $token, $thread_id, $record_id, $message, $is_test, $code, $detail ) {
-		if ( ! API::claim_stream_turn( $token, $thread_id ) ) {
-			return;
-		}
-
 		$recorded = API::instance()->record_chat_failure( $thread_id, $record_id, $message, $is_test, $code, $detail );
 
 		API::keep_stream_reply(
@@ -652,10 +663,8 @@ class Stream {
 			$data['code'] = 'kb_empty';
 		}
 
-		if ( API::claim_stream_turn( $token, $thread_id ) ) {
-			API::instance()->record_chat_failure( $thread_id, $record_id, $message, $is_test, $code, $detail );
-			API::keep_stream_reply( $token, $data );
-		}
+		API::instance()->record_chat_failure( $thread_id, $record_id, $message, $is_test, $code, $detail );
+		API::keep_stream_reply( $token, $data );
 
 		$this->send_event( 'done', $data );
 	}

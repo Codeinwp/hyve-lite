@@ -4027,8 +4027,9 @@ class API extends BaseAPI {
 	}
 
 	/**
-	 * Claim the right to record a streamed turn. False when the widget's poll
-	 * fallback claimed it first and records the turn itself.
+	 * Claim the right to answer a streamed turn, before any model request.
+	 * False when the widget's poll fallback claimed it first and answers the
+	 * turn itself.
 	 *
 	 * @since 2.1.0
 	 *
@@ -4043,16 +4044,8 @@ class API extends BaseAPI {
 			return true;
 		}
 
-		// Kept before the claim, so a fallback that loses it waits for this
-		// reply; briefly, as the stream records within seconds of claiming.
-		set_transient(
-			self::STREAM_REPLY_PREFIX . $token,
-			[
-				'thread_id' => (string) $thread_id,
-				'data'      => null,
-			],
-			2 * MINUTE_IN_SECONDS
-		);
+		// Kept before the claim, so a fallback that loses it waits for this reply.
+		self::hold_stream_turn( $token, $thread_id );
 
 		if ( null !== self::claim_transient( self::STREAM_TURN_PREFIX . $token ) ) {
 			return true;
@@ -4061,6 +4054,35 @@ class API extends BaseAPI {
 		delete_transient( self::STREAM_REPLY_PREFIX . $token );
 
 		return false;
+	}
+
+	/**
+	 * Mark a claimed streamed turn as still being answered, so a poll fallback
+	 * waits for its reply. The stream renews it before each model request; a
+	 * stream that died stops renewing, and the waiting fallback then gets an
+	 * error instead of polling on.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string $token     The stream token.
+	 * @param string $thread_id The turn's conversation id.
+	 *
+	 * @return void
+	 */
+	public static function hold_stream_turn( $token, $thread_id ) {
+		if ( '' === $token ) {
+			return;
+		}
+
+		// Longer than one model request, which is capped at 120 seconds.
+		set_transient(
+			self::STREAM_REPLY_PREFIX . $token,
+			[
+				'thread_id' => (string) $thread_id,
+				'data'      => null,
+			],
+			3 * MINUTE_IN_SECONDS
+		);
 	}
 
 	/**
