@@ -1472,13 +1472,13 @@ PROMPT;
 	 * Uses a raw cURL request because `wp_remote_*` cannot read the response
 	 * body incrementally. Each text delta is passed to `$on_delta` as it
 	 * arrives; the fully assembled text and response id are returned at the end.
-	 * `complete` is false for a reply cut off before `response.completed`.
+	 * A reply cut off before `response.completed` is an error.
 	 *
 	 * @param array<array<string, mixed>> $items        Input items.
 	 * @param string                      $conversation Conversation id.
 	 * @param callable                    $on_delta     Receives each text delta (string).
 	 *
-	 * @return array{id:string,text:string,tool_calls:array<int,array{call_id:string,name:string,arguments:string}>,usage:object|null,complete:bool}|\WP_Error
+	 * @return array{id:string,text:string,tool_calls:array<int,array{call_id:string,name:string,arguments:string}>,usage:object|null}|\WP_Error
 	 */
 	public function stream_response( $items, $conversation, $on_delta ) {
 		if ( ! $this->api_key ) {
@@ -1618,8 +1618,10 @@ PROMPT;
 			return new \WP_Error( 'stream_http_error', sprintf( 'HTTP %d', $code ) );
 		}
 
-		if ( false === $ok && '' === $assembled ) {
-			return new \WP_Error( 'stream_failed', $err ? $err : __( 'The response could not be streamed. Please try again.', 'hyve-lite' ) );
+		// Cut off by the timeout or ended incomplete: the poll fallback retries
+		// the turn rather than keeping part of a reply.
+		if ( false === $ok || ! $complete ) {
+			return new \WP_Error( '' === $assembled ? 'stream_failed' : 'stream_incomplete', $err ? $err : __( 'The response could not be streamed. Please try again.', 'hyve-lite' ) );
 		}
 
 		return [
@@ -1627,8 +1629,6 @@ PROMPT;
 			'text'       => $assembled,
 			'tool_calls' => $tool_calls,
 			'usage'      => $usage,
-			// Not when the transfer ended early (the timeout) or the reply ended incomplete.
-			'complete'   => $complete && false !== $ok,
 		];
 	}
 

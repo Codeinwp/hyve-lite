@@ -363,9 +363,9 @@ class Stream {
 			$answered = $interpreted['answered'];
 			$final    = $interpreted['final'];
 		} else {
-			// The JSON did not parse (e.g. the stream was truncated at the 120s
-			// cap). Keep whatever was already streamed rather than wiping the
-			// visible answer back to the default message.
+			// The completed reply is not valid JSON. Keep whatever was already
+			// streamed rather than wiping the visible answer back to the
+			// default message.
 			$partial = self::extract_partial_response( $result['text'] );
 
 			if ( null !== $partial && '' !== trim( $partial ) ) {
@@ -462,9 +462,7 @@ class Stream {
 			do_action( 'hyve_chat_response', $result['id'], $thread_id, $message, $record_id, $payload, $final );
 		}
 
-		// A cut-off reply is still shown to a widget that waited, but a poll
-		// fallback retries the turn instead of being served it.
-		API::keep_stream_reply( $turn, $data, ! empty( $result['complete'] ) );
+		API::keep_stream_reply( $turn, $data );
 
 		$this->send_event( 'done', $data );
 

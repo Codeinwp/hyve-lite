@@ -100,6 +100,30 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 			$body = [ 'data' => [ [ 'embedding' => [ 0.7, 0.8, 0.9 ] ] ] ];
 		} elseif ( false !== strpos( $url, '/conversations' ) ) {
 			$body = [ 'id' => 'conv_visitor' ];
+		} elseif ( isset( $args['method'] ) && 'GET' === $args['method'] ) {
+			// A poll of the background run: it has finished.
+			$body = [
+				'id'     => 'resp_run1',
+				'object' => 'response',
+				'status' => 'completed',
+				'output' => [
+					[
+						'type'    => 'message',
+						'status'  => 'completed',
+						'role'    => 'assistant',
+						'content' => [
+							[
+								'text' => wp_json_encode(
+									[
+										'response' => 'Refunds take 14 days.',
+										'success'  => true,
+									]
+								),
+							],
+						],
+					],
+				],
+			];
 		} else {
 			$body = [
 				'id'     => 'resp_run1',
@@ -539,33 +563,39 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	}
 
 	/**
-	 * A reply the provider cut off is not served to a fallback as an answer:
-	 * the fallback retries the turn once, on the stream's record.
+	 * A reply the provider cut off is not served or recorded as an answer:
+	 * the stream records the failure, and the fallback's one retry records
+	 * the turn's only reply and fires the reply hook once.
 	 */
-	public function test_cut_off_stream_reply_is_retried_not_served() {
-		$token     = $this->start_stream();
-		$record_id = Threads::create_thread(
-			'How long do refunds take?',
-			[
-				'thread_id' => 'conv_visitor',
-				'sender'    => 'user',
-				'message'   => 'How long do refunds take?',
-			]
-		);
+	public function test_cut_off_stream_reply_is_answered_once_by_the_retry() {
+		$token = $this->start_stream();
 
 		$this->assertIsArray( $this->claim_job( $token ) );
 		$this->assertSame( $token, $this->fall_back( $token )['query_run'] );
 
-		API::allow_stream_retry( $token, $record_id );
-		API::keep_stream_reply( $token, array_merge( $this->stream_reply(), [ 'record_id' => $record_id ] ), false );
+		$responses = did_action( 'hyve_chat_response' );
+
+		// What the stream does when OpenAI::stream_response() reports a cut-off reply.
+		$failed = new ReflectionMethod( Stream::class, 'record_failed_stream' );
+		$failed->setAccessible( true );
+		$failed->invoke( new Stream(), $token, 'conv_visitor', null, 'How long do refunds take?', false, 'stream_incomplete', 'Cut off.' );
 
 		$this->assertSame( 'stream_failed', $this->poll( $token )['code'] );
 
 		$sent = $this->fall_back( $token );
 
 		$this->assertSame( 'resp_run1', $sent['query_run'] );
-		$this->assertSame( $record_id, (int) $sent['record_id'] );
-		$this->assertCount( 1, get_post_meta( $record_id, '_hyve_thread_data', true ) );
+
+		$reply = $this->poll( 'resp_run1' );
+
+		$this->assertSame( 'completed', $reply['status'] );
+		$this->assertSame( $responses + 1, did_action( 'hyve_chat_response' ) );
+
+		$senders = wp_list_pluck( get_post_meta( (int) $sent['record_id'], '_hyve_thread_data', true ), 'sender' );
+
+		$this->assertSame( 1, count( array_keys( $senders, 'user', true ) ) );
+		$this->assertSame( 1, count( array_keys( $senders, 'bot', true ) ) );
+		$this->assertSame( 1, (int) Threads::get_thread_count() );
 
 		$this->requests = [];
 
@@ -574,7 +604,7 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	}
 
 	/**
-	 * A streamed reply is complete only when OpenAI sent `response.completed`.
+	 * A streamed reply that ends before `response.completed` is an error.
 	 */
 	public function test_stream_response_reports_a_cut_off_reply() {
 		$delta = 'data: ' . wp_json_encode(
@@ -590,8 +620,11 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 			]
 		) . "\n\n";
 
-		$this->assertFalse( $this->stream_from( $delta )['complete'] );
-		$this->assertTrue( $this->stream_from( $delta . $done )['complete'] );
+		$cut_off = $this->stream_from( $delta );
+
+		$this->assertWPError( $cut_off );
+		$this->assertSame( 'stream_incomplete', $cut_off->get_error_code() );
+		$this->assertSame( '{"response":"Refunds', $this->stream_from( $delta . $done )['text'] );
 	}
 
 	/**
@@ -599,7 +632,7 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	 *
 	 * @param string $body The SSE body.
 	 *
-	 * @return array<string, mixed>
+	 * @return array<string, mixed>|WP_Error
 	 */
 	private function stream_from( $body ) {
 		// The client requests `<base>responses`, here a temporary file.
@@ -618,8 +651,6 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 			$base->setValue( null, $original );
 			wp_delete_file( $base_url . 'responses' );
 		}
-
-		$this->assertIsArray( $result );
 
 		return $result;
 	}

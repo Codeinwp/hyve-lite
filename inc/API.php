@@ -4117,20 +4117,18 @@ class API extends BaseAPI {
 	 *
 	 * @since 2.1.0
 	 *
-	 * @param string               $token    The stream token.
-	 * @param array<string, mixed> $data     The reply as sent to the widget.
-	 * @param bool                 $complete False for a cut-off reply, which a
-	 *                                       fallback retries, as it does a failed one.
+	 * @param string               $token The stream token.
+	 * @param array<string, mixed> $data  The reply as sent to the widget.
 	 *
 	 * @return void
 	 */
-	public static function keep_stream_reply( $token, $data, $complete = true ) {
+	public static function keep_stream_reply( $token, $data ) {
 		if ( '' === $token ) {
 			return;
 		}
 
 		// Removed first, so a fallback never sees a complete reply as retryable.
-		if ( $complete && empty( $data['failed'] ) ) {
+		if ( empty( $data['failed'] ) ) {
 			delete_transient( self::STREAM_RETRY_PREFIX . $token );
 		}
 
