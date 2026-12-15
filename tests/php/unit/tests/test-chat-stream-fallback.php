@@ -293,7 +293,7 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 		$this->assertTrue( API::claim_stream_turn( $token, 'conv_visitor' ) );
 		$this->assertSame( $token, $this->fall_back( $token )['query_run'] );
 
-		API::allow_stream_retry( $token, $record_id );
+		API::allow_stream_retry( $token, $record_id, 'conv_visitor' );
 		API::keep_stream_reply(
 			$token,
 			[
@@ -550,7 +550,7 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 		);
 
 		$this->assertIsArray( $this->claim_job( $token ) );
-		API::allow_stream_retry( $token, $record_id );
+		API::allow_stream_retry( $token, $record_id, 'conv_visitor' );
 		delete_transient( 'hyve_stream_reply_' . $token );
 
 		$requests = did_filter( 'hyve_chat_request' );
@@ -770,6 +770,133 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 
 			wp_delete_post( (int) $threads[0], true );
 		}
+	}
+
+	/**
+	 * A Connect first turn whose stream died after storing the message is
+	 * retried in the stream's conversation: the platform gets its id, and
+	 * the message and the retry's reply share one record.
+	 */
+	public function test_connect_first_turn_retry_stays_in_the_stream_conversation() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		remove_all_filters( 'pre_http_request' );
+
+		$platform_threads = [];
+
+		// The platform starts a conversation when the request names none.
+		add_filter(
+			'pre_http_request',
+			function ( $pre, $args, $url ) use ( &$platform_threads ) {
+				$payload = json_decode( (string) $args['body'], true );
+				$thread  = ! empty( $payload['thread_id'] ) ? $payload['thread_id'] : 'th-platform-new';
+
+				if ( false !== strpos( $url, Hyve_Connect::SLUG_CHAT ) ) {
+					$platform_threads[] = isset( $payload['thread_id'] ) ? $payload['thread_id'] : null;
+				}
+
+				return [
+					'response' => [ 'code' => 200 ],
+					'body'     => 'event: job_complete' . "\n" . 'data: ' . wp_json_encode(
+						[
+							'thread_id' => $thread,
+							'answered'  => true,
+							'reply'     => 'Refunds take 14 days.',
+						]
+					) . "\n\n",
+				];
+			},
+			10,
+			3
+		);
+
+		$setup = $this->chat(
+			'POST',
+			[
+				'message' => 'How long do refunds take?',
+				'mode'    => 'stream',
+			]
+		)->get_data();
+		$token = $setup['stream_token'];
+
+		$this->assertEmpty( $setup['thread_id'] );
+		$this->assertIsArray( $this->claim_job( $token ) );
+
+		$listener = function () {
+			throw new RuntimeException( 'Listener died.' );
+		};
+
+		add_filter( 'hyve_chat_request', $listener, 20 );
+
+		try {
+			$this->stream_connect(
+				$token,
+				[
+					'thread_id' => 'th-stream',
+					'answered'  => true,
+					'reply'     => '<p>Refunds take 14 days.</p>',
+				]
+			);
+			$this->fail( 'The listener should have ended the stream.' );
+		} catch ( RuntimeException $e ) {
+			$this->assertSame( 'Listener died.', $e->getMessage() );
+		} finally {
+			remove_filter( 'hyve_chat_request', $listener, 20 );
+		}
+
+		// The stream's hold expires, and the first-turn widget falls back with no conversation.
+		delete_transient( 'hyve_stream_reply_' . $token );
+
+		$sent = $this->chat(
+			'POST',
+			[
+				'message'      => 'How long do refunds take?',
+				'stream_token' => $token,
+			]
+		)->get_data();
+
+		$this->assertSame( 'th-stream', $sent['thread_id'] );
+		$this->assertSame( [ 'th-stream' ], $platform_threads );
+
+		$reply = $this->chat(
+			'GET',
+			[
+				'run_id'    => $sent['query_run'],
+				'thread_id' => $sent['thread_id'],
+				'record_id' => $sent['record_id'],
+			]
+		)->get_data();
+
+		$this->assertSame( 'Refunds take 14 days.', wp_strip_all_tags( $reply['message'] ) );
+		$this->assertSame( 1, (int) Threads::get_thread_count() );
+
+		$senders = wp_list_pluck( get_post_meta( (int) $sent['record_id'], '_hyve_thread_data', true ), 'sender' );
+
+		$this->assertSame( [ 'user', 'bot' ], array_values( $senders ) );
+	}
+
+	/**
+	 * A stream whose reply could not be stored keeps its retry mark, so the
+	 * fallback retries the turn instead of being refused.
+	 */
+	public function test_reply_that_could_not_be_stored_leaves_the_retry() {
+		$token = $this->start_stream();
+
+		$this->assertIsArray( $this->claim_job( $token ) );
+
+		$blocked = function ( $value, $old_value ) {
+			return $old_value;
+		};
+
+		add_filter( 'pre_update_option__transient_hyve_stream_reply_' . $token, $blocked, 10, 2 );
+		API::keep_stream_reply( $token, $this->stream_reply() );
+		remove_filter( 'pre_update_option__transient_hyve_stream_reply_' . $token, $blocked, 10 );
+
+		$this->assertNotFalse( get_transient( 'hyve_stream_retry_' . $token ) );
+
+		// The stream's hold expires.
+		delete_transient( 'hyve_stream_reply_' . $token );
+
+		$this->assertSame( 'resp_run1', $this->fall_back( $token )['query_run'] );
 	}
 
 	/**

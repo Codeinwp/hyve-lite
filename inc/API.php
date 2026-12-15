@@ -4052,7 +4052,7 @@ class API extends BaseAPI {
 		self::hold_stream_turn( $token, $thread_id );
 
 		if ( null !== self::claim_transient( self::STREAM_TURN_PREFIX . $token ) ) {
-			self::allow_stream_retry( $token, null );
+			self::allow_stream_retry( $token, null, $thread_id );
 
 			return true;
 		}
@@ -4071,15 +4071,24 @@ class API extends BaseAPI {
 	 * @param string          $token     The stream token.
 	 * @param int|string|null $record_id The thread record the stream recorded
 	 *                                   the visitor's message on, or null.
+	 * @param string          $thread_id The conversation the stream recorded
+	 *                                   it under, which the retry continues.
 	 *
 	 * @return void
 	 */
-	public static function allow_stream_retry( $token, $record_id ) {
+	public static function allow_stream_retry( $token, $record_id, $thread_id ) {
 		if ( '' === $token ) {
 			return;
 		}
 
-		set_transient( self::STREAM_RETRY_PREFIX . $token, [ 'record_id' => $record_id ? (int) $record_id : null ], HOUR_IN_SECONDS );
+		set_transient(
+			self::STREAM_RETRY_PREFIX . $token,
+			[
+				'record_id' => $record_id ? (int) $record_id : null,
+				'thread_id' => (string) $thread_id,
+			],
+			HOUR_IN_SECONDS
+		);
 	}
 
 	/**
@@ -4127,12 +4136,7 @@ class API extends BaseAPI {
 			return;
 		}
 
-		// Removed first, so a fallback never sees a complete reply as retryable.
-		if ( empty( $data['failed'] ) ) {
-			delete_transient( self::STREAM_RETRY_PREFIX . $token );
-		}
-
-		set_transient(
+		$kept = set_transient(
 			self::STREAM_REPLY_PREFIX . $token,
 			[
 				'thread_id' => isset( $data['thread_id'] ) ? (string) $data['thread_id'] : '',
@@ -4140,6 +4144,12 @@ class API extends BaseAPI {
 			],
 			10 * MINUTE_IN_SECONDS
 		);
+
+		// Removed only once the reply is kept: a reply that could not be
+		// stored leaves the fallback its retry instead of a refusal.
+		if ( $kept && empty( $data['failed'] ) ) {
+			delete_transient( self::STREAM_RETRY_PREFIX . $token );
+		}
 	}
 
 	/**
@@ -4161,12 +4171,12 @@ class API extends BaseAPI {
 			return 'running';
 		}
 
-		// Covers a failed or cut-off reply, and a stream that died: its hold expired.
-		if ( false !== get_transient( self::STREAM_RETRY_PREFIX . $token ) ) {
-			return 'retry';
+		if ( is_array( $data ) && empty( $data['failed'] ) ) {
+			return 'answered';
 		}
 
-		return is_array( $data ) && empty( $data['failed'] ) ? 'answered' : '';
+		// Covers a failed or cut-off reply, and a stream that died: its hold expired.
+		return false !== get_transient( self::STREAM_RETRY_PREFIX . $token ) ? 'retry' : '';
 	}
 
 	/**
@@ -4243,6 +4253,12 @@ class API extends BaseAPI {
 		delete_transient( self::STREAM_REPLY_PREFIX . $token );
 
 		$this->retry_record = ! empty( $retry['record_id'] ) ? (int) $retry['record_id'] : null;
+
+		// The conversation the stream recorded the turn under: on a first turn
+		// the widget has none, and a new one would split the record.
+		if ( ! empty( $retry['thread_id'] ) ) {
+			$request->set_param( 'thread_id', (string) $retry['thread_id'] );
+		}
 
 		return null;
 	}

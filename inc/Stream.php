@@ -399,6 +399,7 @@ class Stream {
 		if ( ! $is_test ) {
 			$record_id = $this->record_request(
 				$turn,
+				$thread_id,
 				function () use ( $thread_id, $record_id, $message ) {
 					return apply_filters( 'hyve_chat_request', $thread_id, $record_id, $message );
 				}
@@ -570,6 +571,7 @@ class Stream {
 		if ( ! $is_test ) {
 			$record_id = $this->record_request(
 				$token,
+				$thread,
 				function () use ( $thread, $record_id, $message ) {
 					return apply_filters( 'hyve_chat_request', $thread, $record_id, $message );
 				}
@@ -632,14 +634,15 @@ class Stream {
 	 * stores it (priority 10). A retry after a later listener ends the
 	 * request then reuses the record instead of storing the message again.
 	 *
-	 * @param string   $token  Stream turn token.
-	 * @param callable $record Stores the message and returns its record.
+	 * @param string   $token     Stream turn token.
+	 * @param string   $thread_id The conversation the message is stored under.
+	 * @param callable $record    Stores the message and returns its record.
 	 *
 	 * @return mixed The record.
 	 */
-	private function record_request( $token, $record ) {
-		$track = static function ( $record_id ) use ( $token ) {
-			API::allow_stream_retry( $token, $record_id );
+	private function record_request( $token, $thread_id, $record ) {
+		$track = static function ( $record_id ) use ( $token, $thread_id ) {
+			API::allow_stream_retry( $token, $record_id, $thread_id );
 
 			return $record_id;
 		};
@@ -653,7 +656,7 @@ class Stream {
 		}
 
 		// A later listener may have changed the record.
-		API::allow_stream_retry( $token, $record_id );
+		API::allow_stream_retry( $token, $record_id, $thread_id );
 
 		return $record_id;
 	}
@@ -676,6 +679,7 @@ class Stream {
 	private function record_failed_stream( $token, $thread_id, $record_id, $message, $is_test, $code, $detail ) {
 		$recorded = $this->record_request(
 			$token,
+			$thread_id,
 			function () use ( $thread_id, $record_id, $message, $is_test, $code, $detail ) {
 				return API::instance()->record_chat_failure( $thread_id, $record_id, $message, $is_test, $code, $detail );
 			}
