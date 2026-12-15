@@ -127,6 +127,15 @@ class Threads {
 	}
 
 	/**
+	 * Whether a title migration run is queued, as a continuation or a fallback.
+	 *
+	 * @return bool
+	 */
+	public static function is_migration_queued() {
+		return false !== wp_next_scheduled( self::MIGRATE_TITLES_HOOK ) || false !== wp_next_scheduled( self::MIGRATE_TITLES_HOOK, [ 'fallback' ] );
+	}
+
+	/**
 	 * Move the message out of the title, slug, guid and slug backups of threads
 	 * stored before titles were neutral. Runs batches until none remain or the time budget
 	 * is spent, then schedules the rest on cron.
@@ -141,22 +150,23 @@ class Threads {
 		$total    = 0;
 
 		// Cron drops an event before running it, and the SDK marks the migration
-		// done, so keep a later run queued in case this request dies.
-		wp_clear_scheduled_hook( self::MIGRATE_TITLES_HOOK );
-		wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::MIGRATE_TITLES_HOOK );
+		// done, so a fallback run stays queued until a run finds nothing left.
+		if ( ! wp_next_scheduled( self::MIGRATE_TITLES_HOOK, [ 'fallback' ] ) ) {
+			wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::MIGRATE_TITLES_HOOK, [ 'fallback' ] );
+		}
 
 		do {
 			$migrated = self::migrate_title_batch( $limit, $full );
 			$total   += $migrated;
 		} while ( $full && $migrated > 0 && microtime( true ) < $deadline );
 
-		wp_clear_scheduled_hook( self::MIGRATE_TITLES_HOOK );
-
 		// Decide from what remains, not from this run's batches: an overlapping
-		// run may have taken them and died. A run that changed nothing waits, so
-		// it doesn't select the same rows in a tight loop.
-		if ( self::has_legacy_threads() ) {
-			wp_schedule_single_event( $migrated > 0 ? time() : time() + 5 * MINUTE_IN_SECONDS, self::MIGRATE_TITLES_HOOK );
+		// run may have taken them and died. A run that changed nothing leaves
+		// only the fallback, so it doesn't select the same rows in a tight loop.
+		if ( ! self::has_legacy_threads() ) {
+			wp_unschedule_hook( self::MIGRATE_TITLES_HOOK );
+		} elseif ( $migrated > 0 && ! wp_next_scheduled( self::MIGRATE_TITLES_HOOK ) ) {
+			wp_schedule_single_event( time(), self::MIGRATE_TITLES_HOOK );
 		}
 
 		return $total;
@@ -570,6 +580,8 @@ class Threads {
 	 * @return int
 	 */
 	public static function add_message( $post_id, $data ) {
+		global $wpdb;
+
 		$thread_id = get_post_meta( $post_id, '_hyve_thread_id', true );
 
 		if ( $thread_id !== $data['thread_id'] ) {
@@ -590,13 +602,17 @@ class Threads {
 		update_post_meta( $post_id, '_hyve_thread_data', $thread_data );
 		update_post_meta( $post_id, '_hyve_thread_count', count( $thread_data ) );
 		
-		wp_update_post(
+		// Only the dates: wp_update_post() writes the whole row back, which
+		// could restore a title the title migration replaced meanwhile.
+		$wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- The cache is cleaned below.
+			$wpdb->posts,
 			[
-				'ID'                => $post_id,
 				'post_modified'     => current_time( 'mysql' ),
 				'post_modified_gmt' => current_time( 'mysql', true ),
-			]
+			],
+			[ 'ID' => $post_id ]
 		);
+		clean_post_cache( $post_id );
 
 		self::flush_stats_cache();
 		return $post_id;

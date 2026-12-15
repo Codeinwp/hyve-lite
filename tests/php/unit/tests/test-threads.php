@@ -372,7 +372,7 @@ class Test_Threads extends WP_UnitTestCase {
 		add_post_meta( $stored[0], '_wp_old_slug', sanitize_title( self::VISITOR_MESSAGE ) );
 		add_post_meta( $stored[1], '_wp_desired_post_slug', sanitize_title( self::VISITOR_MESSAGE ) );
 
-		wp_clear_scheduled_hook( Threads::MIGRATE_TITLES_HOOK );
+		wp_unschedule_hook( Threads::MIGRATE_TITLES_HOOK );
 
 		require_once dirname( __DIR__, 4 ) . '/vendor/codeinwp/themeisle-sdk/src/Modules/Abstract_Migration.php';
 
@@ -381,12 +381,12 @@ class Test_Threads extends WP_UnitTestCase {
 		$this->assertTrue( $migration->should_run() );
 
 		$this->assertSame( 2, Threads::migrate_stored_titles( 2, 0 ) );
-		$this->assertNotFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
+		$this->assertTrue( Threads::is_migration_queued() );
 
-		wp_clear_scheduled_hook( Threads::MIGRATE_TITLES_HOOK );
+		wp_unschedule_hook( Threads::MIGRATE_TITLES_HOOK );
 
 		$this->assertSame( 1, Threads::migrate_stored_titles( 2, 0 ) );
-		$this->assertFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
+		$this->assertFalse( Threads::is_migration_queued() );
 		$this->assertSame( 0, Threads::migrate_stored_titles( 2, 0 ) );
 		$this->assertFalse( $migration->should_run() );
 
@@ -437,11 +437,11 @@ class Test_Threads extends WP_UnitTestCase {
 			$this->create_stored_thread();
 		}
 
-		wp_clear_scheduled_hook( Threads::MIGRATE_TITLES_HOOK );
+		wp_unschedule_hook( Threads::MIGRATE_TITLES_HOOK );
 
 		$this->assertSame( 5, Threads::migrate_stored_titles( 2 ) );
 		$this->assertFalse( Threads::has_legacy_threads() );
-		$this->assertFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
+		$this->assertFalse( Threads::is_migration_queued() );
 	}
 
 	/**
@@ -528,7 +528,7 @@ class Test_Threads extends WP_UnitTestCase {
 	public function test_migration_resumes_after_a_killed_run() {
 		$stored = [ $this->create_stored_thread(), $this->create_stored_thread() ];
 
-		wp_clear_scheduled_hook( Threads::MIGRATE_TITLES_HOOK );
+		wp_unschedule_hook( Threads::MIGRATE_TITLES_HOOK );
 
 		$kill = static function () {
 			throw new RuntimeException( 'killed' );
@@ -545,12 +545,12 @@ class Test_Threads extends WP_UnitTestCase {
 			remove_action( 'clean_post_cache', $kill );
 		}
 
-		$this->assertNotFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
+		$this->assertTrue( Threads::is_migration_queued() );
 
 		do_action( Threads::MIGRATE_TITLES_HOOK );
 
 		$this->assertFalse( Threads::has_legacy_threads() );
-		$this->assertFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
+		$this->assertFalse( Threads::is_migration_queued() );
 
 		foreach ( $stored as $record_id ) {
 			$this->assertSame( self::VISITOR_MESSAGE, get_post_meta( $record_id, '_hyve_thread_title', true ) );
@@ -565,7 +565,7 @@ class Test_Threads extends WP_UnitTestCase {
 
 		$stored = [ $this->create_stored_thread(), $this->create_stored_thread(), $this->create_stored_thread() ];
 
-		wp_clear_scheduled_hook( Threads::MIGRATE_TITLES_HOOK );
+		wp_unschedule_hook( Threads::MIGRATE_TITLES_HOOK );
 
 		// Another run updates this batch's rows first, then dies.
 		$other_run = static function () use ( $wpdb, $stored, &$other_run ) {
@@ -587,12 +587,84 @@ class Test_Threads extends WP_UnitTestCase {
 
 		$this->assertSame( 0, Threads::migrate_stored_titles( 2, 0 ) );
 		$this->assertTrue( Threads::has_legacy_threads() );
-		$this->assertNotFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
+		$this->assertTrue( Threads::is_migration_queued() );
 
 		do_action( Threads::MIGRATE_TITLES_HOOK );
 
 		$this->assertFalse( Threads::has_legacy_threads() );
-		$this->assertFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
+		$this->assertFalse( Threads::is_migration_queued() );
+	}
+
+	/**
+	 * A run that dies before its last check still leaves a run queued.
+	 */
+	public function test_run_stopped_before_its_last_check_stays_queued() {
+		$this->create_stored_thread();
+
+		wp_unschedule_hook( Threads::MIGRATE_TITLES_HOOK );
+
+		// The closing check is the only legacy query limited to one row.
+		$kill = static function ( $query ) {
+			if ( false !== strpos( $query, 'NOT REGEXP' ) && preg_match( '/LIMIT 1$/', $query ) ) {
+				throw new RuntimeException( 'killed' );
+			}
+
+			return $query;
+		};
+
+		add_filter( 'query', $kill );
+
+		try {
+			Threads::migrate_stored_titles();
+			$this->fail( 'The run should have been killed.' );
+		} catch ( RuntimeException $e ) {
+			$this->assertSame( 'killed', $e->getMessage() );
+		} finally {
+			remove_filter( 'query', $kill );
+		}
+
+		$this->assertTrue( Threads::is_migration_queued() );
+	}
+
+	/**
+	 * A message added while the migration runs doesn't restore the legacy title.
+	 */
+	public function test_message_added_during_migration_keeps_neutral_title() {
+		global $wpdb;
+
+		$record_id = $this->create_stored_thread();
+
+		update_post_meta( $record_id, '_hyve_thread_data', [] );
+
+		// The migration lands just before the message's update query runs.
+		$migrate = static function ( $query ) use ( $wpdb, &$migrate ) {
+			if ( 0 === strpos( $query, 'UPDATE `' . $wpdb->posts . '`' ) && false !== strpos( $query, 'post_modified' ) ) {
+				remove_filter( 'query', $migrate );
+				Threads::migrate_stored_titles();
+			}
+
+			return $query;
+		};
+
+		add_filter( 'query', $migrate );
+
+		Threads::add_message(
+			$record_id,
+			[
+				'thread_id' => 'conv_late',
+				'sender'    => 'bot',
+				'message'   => 'Hello',
+			]
+		);
+
+		remove_filter( 'query', $migrate );
+
+		$post = get_post( $record_id );
+
+		$this->assertSame( 'Chat thread', $post->post_title );
+		$this->assertStringStartsWith( 'thread-', $post->post_name );
+		$this->assertFalse( Threads::has_legacy_threads() );
+		$this->assertCount( 1, get_post_meta( $record_id, '_hyve_thread_data', true ) );
 	}
 
 	/**
