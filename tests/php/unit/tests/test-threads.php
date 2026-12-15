@@ -338,12 +338,15 @@ class Test_Threads extends WP_UnitTestCase {
 	 * @return int
 	 */
 	private function create_stored_thread() {
+		$slug = sanitize_title( self::VISITOR_MESSAGE );
+
 		return self::factory()->post->create(
 			[
 				'post_type'   => 'hyve_threads',
 				'post_title'  => self::VISITOR_MESSAGE,
-				'post_name'   => sanitize_title( self::VISITOR_MESSAGE ),
+				'post_name'   => $slug,
 				'post_status' => 'publish',
+				'guid'        => home_url( '/threads/' . $slug . '/' ),
 			]
 		);
 	}
@@ -391,6 +394,7 @@ class Test_Threads extends WP_UnitTestCase {
 
 			$this->assertSame( 'Chat thread', $post->post_title );
 			$this->assertStringStartsWith( 'thread-', $post->post_name );
+			$this->assertSame( (string) get_permalink( $record_id ), $post->guid );
 			$this->assertSame( self::VISITOR_MESSAGE, get_post_meta( $record_id, '_hyve_thread_title', true ) );
 		}
 

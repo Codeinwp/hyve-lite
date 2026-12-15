@@ -1,6 +1,6 @@
 <?php
 /**
- * Move the visitor's message out of the title and slug of stored chat threads.
+ * Move the visitor's message out of the title, slug and guid of stored chat threads.
  *
  * Core reads a post's stored title in places no filter reaches, such as the
  * Navigation block. New threads store a neutral title; this moves older ones

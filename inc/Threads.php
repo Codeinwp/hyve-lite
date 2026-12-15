@@ -79,7 +79,7 @@ class Threads {
 	}
 
 	/**
-	 * Move the message out of the title and slug of threads stored before
+	 * Move the message out of the title, slug and guid of threads stored before
 	 * titles were neutral. Runs batches until none remain or the time budget
 	 * is spent, then schedules the rest on cron.
 	 *
@@ -139,6 +139,8 @@ class Threads {
 				[
 					'post_title' => self::NEUTRAL_TITLE,
 					'post_name'  => 'thread-' . wp_generate_uuid4(),
+					// The guid was built from the old message-based permalink.
+					'guid'       => (string) get_permalink( $post_id ),
 				],
 				[
 					'ID'         => $post_id,
