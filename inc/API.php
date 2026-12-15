@@ -872,8 +872,10 @@ class API extends BaseAPI {
 				wp_cache_delete( 'hyve_settings', 'options' );
 				wp_cache_delete( 'alloptions', 'options' );
 				$stored = get_option( 'hyve_settings', [] );
+				// An unstored mode comes from the defaults, as in get_settings().
+				$stored = wp_parse_args( is_array( $stored ) ? $stored : [], Main::get_default_settings() );
 
-				if ( ! is_array( $stored ) || Hyve_Connect::MODE_CONNECT !== ( $stored['ai_mode'] ?? Hyve_Connect::MODE_SELF ) ) {
+				if ( Hyve_Connect::MODE_CONNECT !== $stored['ai_mode'] ) {
 					return $this->settings_response( [ 'error' => __( 'Hyve Connect was turned off while you were saving. Reload the page and try again.', 'hyve-lite' ) ] );
 				}
 			}
