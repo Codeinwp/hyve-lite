@@ -73,7 +73,12 @@ class Threads {
 	}
 
 	/**
-	 * Threads whose title isn't neutral or whose slug isn't an opaque `thread-` one.
+	 * A migrated thread's slug: `thread-<uuid4>`, with core's trash suffix.
+	 */
+	private const OPAQUE_SLUG_PATTERN = '^thread-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(__trashed)?$';
+
+	/**
+	 * Threads whose title isn't neutral or whose slug isn't an opaque `thread-<uuid4>`.
 	 *
 	 * @param int $limit Rows to return.
 	 *
@@ -87,7 +92,7 @@ class Threads {
 		 *
 		 * @var array<int, object{ID: string, post_title: string, post_name: string}> $rows
 		 */
-		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT ID, post_title, post_name FROM %i WHERE post_type = 'hyve_threads' AND ( post_title <> %s OR post_name NOT LIKE %s ) ORDER BY ID LIMIT %d", $wpdb->posts, self::NEUTRAL_TITLE, 'thread-%', $limit ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off migration.
+		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT ID, post_title, post_name FROM %i WHERE post_type = 'hyve_threads' AND ( post_title <> %s OR post_name NOT REGEXP %s ) ORDER BY ID LIMIT %d", $wpdb->posts, self::NEUTRAL_TITLE, self::OPAQUE_SLUG_PATTERN, $limit ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off migration.
 
 		return $rows;
 	}
@@ -135,13 +140,20 @@ class Threads {
 		$deadline = microtime( true ) + $budget;
 		$total    = 0;
 
+		// Cron drops an event before running it, and the SDK marks the migration
+		// done, so keep a later run queued in case this request dies.
+		wp_clear_scheduled_hook( self::MIGRATE_TITLES_HOOK );
+		wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::MIGRATE_TITLES_HOOK );
+
 		do {
 			$migrated = self::migrate_title_batch( $limit, $full );
 			$total   += $migrated;
 		} while ( $full && $migrated > 0 && microtime( true ) < $deadline );
 
+		wp_clear_scheduled_hook( self::MIGRATE_TITLES_HOOK );
+
 		// A full batch that changed nothing would select the same rows forever.
-		if ( $full && $migrated > 0 && ! wp_next_scheduled( self::MIGRATE_TITLES_HOOK ) ) {
+		if ( $full && $migrated > 0 ) {
 			wp_schedule_single_event( time(), self::MIGRATE_TITLES_HOOK );
 		}
 

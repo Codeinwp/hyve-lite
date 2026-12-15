@@ -498,6 +498,66 @@ class Test_Threads extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A message slug that happens to start with `thread-` is still replaced.
+	 */
+	public function test_migration_replaces_message_slug_starting_with_thread() {
+		$record_id = self::factory()->post->create(
+			[
+				'post_type'   => 'hyve_threads',
+				'post_title'  => 'Chat thread',
+				'post_name'   => 'thread-123-refund-sam-dummy',
+				'post_status' => 'publish',
+				'guid'        => home_url( '/threads/thread-123-refund-sam-dummy/' ),
+			]
+		);
+
+		$this->assertTrue( Threads::has_legacy_threads() );
+
+		Threads::migrate_stored_titles();
+
+		$post = get_post( $record_id );
+
+		$this->assertMatchesRegularExpression( '/^thread-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/', $post->post_name );
+		$this->assertStringNotContainsString( 'refund', $post->guid );
+		$this->assertFalse( Threads::has_legacy_threads() );
+	}
+
+	/**
+	 * A run that dies partway leaves a cron event that finishes the migration.
+	 */
+	public function test_migration_resumes_after_a_killed_run() {
+		$stored = [ $this->create_stored_thread(), $this->create_stored_thread() ];
+
+		wp_clear_scheduled_hook( Threads::MIGRATE_TITLES_HOOK );
+
+		$kill = static function () {
+			throw new RuntimeException( 'killed' );
+		};
+
+		add_action( 'clean_post_cache', $kill );
+
+		try {
+			Threads::migrate_stored_titles();
+			$this->fail( 'The run should have been killed.' );
+		} catch ( RuntimeException $e ) {
+			$this->assertSame( 'killed', $e->getMessage() );
+		} finally {
+			remove_action( 'clean_post_cache', $kill );
+		}
+
+		$this->assertNotFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
+
+		do_action( Threads::MIGRATE_TITLES_HOOK );
+
+		$this->assertFalse( Threads::has_legacy_threads() );
+		$this->assertFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
+
+		foreach ( $stored as $record_id ) {
+			$this->assertSame( self::VISITOR_MESSAGE, get_post_meta( $record_id, '_hyve_thread_title', true ) );
+		}
+	}
+
+	/**
 	 * A batch run twice at once doesn't overwrite a moved message.
 	 */
 	public function test_migration_keeps_moved_message() {
