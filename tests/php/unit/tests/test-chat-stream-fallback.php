@@ -922,6 +922,34 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A fallback that overlaps the poll serving a stream's reply starts no
+	 * run, even when the stream's retry mark survived its cleanup.
+	 */
+	public function test_fallback_overlapping_the_serving_poll_starts_no_run() {
+		$token = $this->start_stream();
+
+		$this->assertIsArray( $this->claim_job( $token ) );
+
+		API::keep_stream_reply( $token, $this->stream_reply() );
+		API::allow_stream_retry( $token, 41, 'conv_visitor' );
+
+		$overlap = null;
+
+		add_action(
+			'deleted_transient',
+			function ( $transient ) use ( $token, &$overlap ) {
+				if ( null === $overlap && 'hyve_stream_reply_' . $token === $transient ) {
+					$overlap = $this->fall_back( $token );
+				}
+			}
+		);
+
+		$this->assertSame( 'completed', $this->poll( $token )['status'] );
+		$this->assertArrayHasKey( 'error', $overlap );
+		$this->assertSame( 0, $this->model_runs() );
+	}
+
+	/**
 	 * A failed Connect first turn retried after the site switched to
 	 * self-hosted records its reply on the stream's record.
 	 */

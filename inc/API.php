@@ -4294,15 +4294,16 @@ class API extends BaseAPI {
 			return '' !== $run_id && false !== get_transient( self::STREAM_REPLY_PREFIX . $run_id ) ? [ 'error' => __( 'No messages found.', 'hyve-lite' ) ] : null;
 		}
 
+		// The turn is answered: a retry mark the stream failed to remove goes
+		// before the reply is claimed, so no fallback with the token, not even
+		// one overlapping this poll, runs it again.
+		delete_transient( self::STREAM_RETRY_PREFIX . $run_id );
+
 		$reply = self::claim_transient( self::STREAM_REPLY_PREFIX . $run_id );
 
 		if ( ! is_array( $reply ) || ! isset( $reply['data'] ) || ! is_array( $reply['data'] ) || ! empty( $reply['data']['failed'] ) ) {
 			return [ 'error' => __( 'No messages found.', 'hyve-lite' ) ];
 		}
-
-		// A served turn is answered: a retry mark the stream failed to remove
-		// must not let a later fallback with the token run it again.
-		delete_transient( self::STREAM_RETRY_PREFIX . $run_id );
 
 		return array_merge( $reply['data'], [ 'status' => 'completed' ] );
 	}
