@@ -4,7 +4,7 @@
  *
  * Core reads a post's stored title in places no filter reaches, such as the
  * Navigation block. New threads store a neutral title; this moves older ones
- * to it in batches, continuing on cron.
+ * to it in batches for up to 10 seconds, continuing on cron.
  *
  * @package Codeinwp\HyveLite
  */
@@ -26,7 +26,7 @@ return new class() extends \ThemeisleSDK\Modules\Abstract_Migration {
 	}
 
 	/**
-	 * Migrate the first batch; later batches run on cron.
+	 * Migrate for up to 10 seconds; the rest continue on cron.
 	 *
 	 * @return void
 	 */

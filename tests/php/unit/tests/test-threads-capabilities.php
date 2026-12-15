@@ -317,6 +317,46 @@ class Test_Threads_Capabilities extends WP_XMLRPC_UnitTestCase {
 	}
 
 	/**
+	 * Run a WXR export of all content.
+	 *
+	 * @return string
+	 */
+	private function export_all() {
+		require_once ABSPATH . 'wp-admin/includes/export.php';
+
+		ob_start();
+		try {
+			// export_wp() sends download headers, which fail under the CLI.
+			@export_wp( [ 'content' => 'all' ] ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		} finally {
+			$output = (string) ob_get_clean();
+		}
+
+		return $output;
+	}
+
+	/**
+	 * An export by a user who can't read threads carries no visitor message.
+	 */
+	public function test_export_hides_thread_messages() {
+		$exporter = self::factory()->user->create( [ 'role' => 'editor' ] );
+
+		( new WP_User( $exporter ) )->add_cap( 'export' );
+		wp_set_current_user( $exporter );
+
+		$export = $this->export_all();
+
+		$this->assertStringContainsString( '<wp:post_id>' . $this->record_id . '</wp:post_id>', $export );
+		$this->assertStringNotContainsString( 'Sam Dummy', $export );
+
+		// export_wp() declares functions, so it runs once per process.
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+
+		$this->assertFalse( apply_filters( 'wxr_export_skip_postmeta', false, '_hyve_thread_title', null ) );
+		$this->assertFalse( apply_filters( 'wxr_export_skip_postmeta', false, '_hyve_thread_data', null ) );
+	}
+
+	/**
 	 * Users who can read threads still see the real title.
 	 */
 	public function test_readers_see_thread_title() {

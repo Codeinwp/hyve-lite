@@ -374,14 +374,14 @@ class Test_Threads extends WP_UnitTestCase {
 
 		$this->assertTrue( $migration->should_run() );
 
-		$this->assertSame( 2, Threads::migrate_stored_titles( 2 ) );
+		$this->assertSame( 2, Threads::migrate_stored_titles( 2, 0 ) );
 		$this->assertNotFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
 
 		wp_clear_scheduled_hook( Threads::MIGRATE_TITLES_HOOK );
 
-		$this->assertSame( 1, Threads::migrate_stored_titles( 2 ) );
+		$this->assertSame( 1, Threads::migrate_stored_titles( 2, 0 ) );
 		$this->assertFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
-		$this->assertSame( 0, Threads::migrate_stored_titles( 2 ) );
+		$this->assertSame( 0, Threads::migrate_stored_titles( 2, 0 ) );
 		$this->assertFalse( $migration->should_run() );
 
 		$this->assertSame( 'Already neutral', get_post_meta( $new, '_hyve_thread_title', true ) );
@@ -418,6 +418,21 @@ class Test_Threads extends WP_UnitTestCase {
 		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
 
 		$this->assertSame( self::VISITOR_MESSAGE, get_the_title( $stored[0] ) );
+	}
+
+	/**
+	 * One run keeps migrating batches while its time budget lasts.
+	 */
+	public function test_migration_runs_several_batches_in_one_call() {
+		for ( $i = 0; $i < 5; $i++ ) {
+			$this->create_stored_thread();
+		}
+
+		wp_clear_scheduled_hook( Threads::MIGRATE_TITLES_HOOK );
+
+		$this->assertSame( 5, Threads::migrate_stored_titles( 2 ) );
+		$this->assertFalse( Threads::has_stored_titles() );
+		$this->assertFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
 	}
 
 	/**

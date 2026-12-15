@@ -39,6 +39,23 @@ class Threads {
 		add_filter( 'get_the_guid', [ $this, 'hide_guid' ], 10, 2 );
 		add_filter( 'wp_insert_post_parent', [ $this, 'reject_thread_parent' ], 10, 3 );
 		add_action( self::MIGRATE_TITLES_HOOK, [ self::class, 'run_title_migration' ] );
+		add_filter( 'wxr_export_skip_postmeta', [ $this, 'skip_export_meta' ], 10, 2 );
+	}
+
+	/**
+	 * Leave thread messages out of a WXR export by a user who can't read threads.
+	 *
+	 * @param bool   $skip     Whether to skip the meta.
+	 * @param string $meta_key Meta key.
+	 *
+	 * @return bool
+	 */
+	public function skip_export_meta( $skip, $meta_key ) {
+		if ( in_array( $meta_key, [ '_hyve_thread_title', '_hyve_thread_data' ], true ) && ! current_user_can( 'hyve_read_messages' ) ) {
+			return true;
+		}
+
+		return $skip;
 	}
 
 	/**
@@ -63,13 +80,40 @@ class Threads {
 
 	/**
 	 * Move the message out of the title and slug of threads stored before
-	 * titles were neutral, one batch per run. Schedules the next batch.
+	 * titles were neutral. Runs batches until none remain or the time budget
+	 * is spent, then schedules the rest on cron.
 	 *
-	 * @param int $limit Threads per batch.
+	 * @param int $limit  Threads per batch.
+	 * @param int $budget Seconds to keep starting batches.
 	 *
 	 * @return int Threads migrated.
 	 */
-	public static function migrate_stored_titles( $limit = 100 ) {
+	public static function migrate_stored_titles( $limit = 100, $budget = 10 ) {
+		$deadline = microtime( true ) + $budget;
+		$total    = 0;
+
+		do {
+			$migrated = self::migrate_title_batch( $limit, $full );
+			$total   += $migrated;
+		} while ( $full && $migrated > 0 && microtime( true ) < $deadline );
+
+		// A full batch that changed nothing would select the same rows forever.
+		if ( $full && $migrated > 0 && ! wp_next_scheduled( self::MIGRATE_TITLES_HOOK ) ) {
+			wp_schedule_single_event( time(), self::MIGRATE_TITLES_HOOK );
+		}
+
+		return $total;
+	}
+
+	/**
+	 * Migrate one batch of stored thread titles.
+	 *
+	 * @param int  $limit Threads per batch.
+	 * @param bool $full  Set to whether the batch was full.
+	 *
+	 * @return int Threads migrated.
+	 */
+	private static function migrate_title_batch( $limit, &$full ) {
 		global $wpdb;
 
 		/**
@@ -105,10 +149,7 @@ class Threads {
 			clean_post_cache( $post_id );
 		}
 
-		// A full batch that changed nothing would select the same rows forever.
-		if ( count( $rows ) === $limit && $migrated > 0 && ! wp_next_scheduled( self::MIGRATE_TITLES_HOOK ) ) {
-			wp_schedule_single_event( time(), self::MIGRATE_TITLES_HOOK );
-		}
+		$full = count( $rows ) === $limit;
 
 		return $migrated;
 	}
