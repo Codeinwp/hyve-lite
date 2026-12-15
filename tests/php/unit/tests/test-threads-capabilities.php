@@ -276,6 +276,46 @@ class Test_Threads_Capabilities extends WP_XMLRPC_UnitTestCase {
 	}
 
 	/**
+	 * An Editor can't make a thread the parent of a page and read its title back.
+	 */
+	public function test_thread_cannot_be_a_page_parent() {
+		self::make_user_by_role( 'editor' );
+
+		$page_id = $this->myxmlrpcserver->wp_newPage(
+			[
+				1,
+				'editor',
+				'editor',
+				[
+					'title'             => 'Probe',
+					'wp_page_parent_id' => $this->record_id,
+					'post_status'       => 'publish',
+				],
+			]
+		);
+
+		$this->assertIsString( $page_id );
+		$this->assertSame( 0, get_post( (int) $page_id )->post_parent );
+
+		$other = self::factory()->post->create( [ 'post_type' => 'page' ] );
+
+		$updated = wp_update_post( // phpcs:ignore WordPressVIPMinimum.Functions.RestrictedFunctions.wp_update_post_wp_update_post
+			[
+				'ID'          => $other,
+				'post_parent' => $this->record_id,
+			]
+		);
+
+		$this->assertSame( $other, $updated );
+		$this->assertSame( 0, get_post( $other )->post_parent );
+
+		$page = $this->myxmlrpcserver->wp_getPage( [ 1, (int) $page_id, 'editor', 'editor' ] );
+
+		$this->assertIsArray( $page );
+		$this->assertStringNotContainsString( 'Sam Dummy', (string) $page['wp_page_parent_title'] );
+	}
+
+	/**
 	 * Users who can read threads still see the real title.
 	 */
 	public function test_readers_see_thread_title() {

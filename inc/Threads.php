@@ -27,6 +27,25 @@ class Threads {
 		add_filter( 'pings_open', [ $this, 'close_comments' ], 10, 2 );
 		add_filter( 'the_title', [ $this, 'hide_title' ], 10, 2 );
 		add_filter( 'get_the_guid', [ $this, 'hide_guid' ], 10, 2 );
+		add_filter( 'wp_insert_post_parent', [ $this, 'reject_thread_parent' ], 10, 3 );
+	}
+
+	/**
+	 * Keep threads from being another post's parent. XML-RPC returns a page's
+	 * parent title unfiltered.
+	 *
+	 * @param int                  $post_parent Parent post ID.
+	 * @param int                  $post_id     Post ID.
+	 * @param array<string, mixed> $new_postarr Parsed post data.
+	 *
+	 * @return int
+	 */
+	public function reject_thread_parent( $post_parent, $post_id, $new_postarr ) {
+		if ( $post_parent && 'hyve_threads' === get_post_type( $post_parent ) && 'hyve_threads' !== ( $new_postarr['post_type'] ?? '' ) ) {
+			return 0;
+		}
+
+		return $post_parent;
 	}
 
 	/**
