@@ -558,6 +558,44 @@ class Test_Threads extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A run whose batch another run already migrated keeps the migration queued.
+	 */
+	public function test_overlapping_run_keeps_the_continuation() {
+		global $wpdb;
+
+		$stored = [ $this->create_stored_thread(), $this->create_stored_thread(), $this->create_stored_thread() ];
+
+		wp_clear_scheduled_hook( Threads::MIGRATE_TITLES_HOOK );
+
+		// Another run updates this batch's rows first, then dies.
+		$other_run = static function () use ( $wpdb, $stored, &$other_run ) {
+			remove_action( 'added_post_meta', $other_run );
+
+			foreach ( [ $stored[0], $stored[1] ] as $record_id ) {
+				$wpdb->update(
+					$wpdb->posts,
+					[
+						'post_title' => 'Chat thread',
+						'post_name'  => 'thread-' . wp_generate_uuid4(),
+					],
+					[ 'ID' => $record_id ]
+				);
+			}
+		};
+
+		add_action( 'added_post_meta', $other_run );
+
+		$this->assertSame( 0, Threads::migrate_stored_titles( 2, 0 ) );
+		$this->assertTrue( Threads::has_legacy_threads() );
+		$this->assertNotFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
+
+		do_action( Threads::MIGRATE_TITLES_HOOK );
+
+		$this->assertFalse( Threads::has_legacy_threads() );
+		$this->assertFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
+	}
+
+	/**
 	 * A batch run twice at once doesn't overwrite a moved message.
 	 */
 	public function test_migration_keeps_moved_message() {

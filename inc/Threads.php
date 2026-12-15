@@ -152,9 +152,11 @@ class Threads {
 
 		wp_clear_scheduled_hook( self::MIGRATE_TITLES_HOOK );
 
-		// A full batch that changed nothing would select the same rows forever.
-		if ( $full && $migrated > 0 ) {
-			wp_schedule_single_event( time(), self::MIGRATE_TITLES_HOOK );
+		// Decide from what remains, not from this run's batches: an overlapping
+		// run may have taken them and died. A run that changed nothing waits, so
+		// it doesn't select the same rows in a tight loop.
+		if ( self::has_legacy_threads() ) {
+			wp_schedule_single_event( $migrated > 0 ? time() : time() + 5 * MINUTE_IN_SECONDS, self::MIGRATE_TITLES_HOOK );
 		}
 
 		return $total;
