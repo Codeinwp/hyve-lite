@@ -3585,7 +3585,11 @@ class DB_Table {
 		}
 
 		foreach ( $post_ids as $post_id ) {
-			// The flag goes first: queue workers and uploads check it.
+			// Marked before anything is removed, so a stopped request leaves
+			// the post restorable.
+			update_post_meta( $post_id, '_hyve_withdrawn', 1 );
+
+			// The flag goes next: queue workers and uploads check it.
 			delete_post_meta( $post_id, '_hyve_added' );
 
 			foreach ( [ '_hyve_needs_update', '_hyve_connect_update_attempts', '_hyve_processing_error', '_hyve_moderation_failed', '_hyve_moderation_review', '_hyve_post_processing' ] as $key ) {
@@ -3595,8 +3599,9 @@ class DB_Table {
 			$this->connect_forget_sync( $post_id );
 			$this->delete_by_post_id( $post_id );
 
-			// The marker goes last: a publish that restores the post from it
-			// must not have its flag cleared by the steps above.
+			// And again last: a publish that restored the post meanwhile
+			// consumed it, and the status check after withdrawing restores
+			// the post again from it.
 			update_post_meta( $post_id, '_hyve_withdrawn', 1 );
 		}
 
@@ -3686,11 +3691,24 @@ class DB_Table {
 			return;
 		}
 
-		// The marker goes last, so a stopped request leaves the restore owed.
+		// The marker goes last, and only once both flags are stored, so a
+		// stopped request or a failed write leaves the restore owed.
 		update_post_meta( $post_id, '_hyve_added', 1 );
 		update_post_meta( $post_id, '_hyve_needs_update', 1 );
 		wp_schedule_single_event( time(), 'hyve_update_posts' );
+
+		wp_cache_delete( $post_id, 'post_meta' );
+
+		if ( '' === (string) get_post_meta( $post_id, '_hyve_added', true ) || '' === (string) get_post_meta( $post_id, '_hyve_needs_update', true ) ) {
+			return;
+		}
+
 		delete_post_meta( $post_id, '_hyve_withdrawn' );
+
+		// Unpublished meanwhile: that withdrawal's marker was just removed.
+		if ( ! self::source_is_public( $post_id ) ) {
+			$this->withdraw_sources( [ $post_id ] );
+		}
 	}
 
 	/**

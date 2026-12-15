@@ -1004,6 +1004,74 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A restore whose flag can't be written keeps the withdrawal marker,
+	 * so the next status change restores the post.
+	 */
+	public function test_restore_keeps_the_marker_when_a_flag_is_not_stored() {
+		$post_id = self::factory()->post->create();
+		update_post_meta( $post_id, '_hyve_withdrawn', 1 );
+		$fail = function ( $check, $object_id, $meta_key ) {
+			return '_hyve_added' === $meta_key ? false : $check;
+		};
+		add_filter( 'add_post_metadata', $fail, 10, 3 );
+
+		DB_Table::instance()->restore_source( $post_id );
+		remove_filter( 'add_post_metadata', $fail, 10 );
+
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_withdrawn', true ) );
+	}
+
+	/**
+	 * A withdrawal that lands while a restore runs keeps the post withdrawn.
+	 */
+	public function test_withdrawal_during_a_restore_keeps_the_post_withdrawn() {
+		global $wpdb;
+		$post_id = $this->indexed_post( 'Raced text.' );
+		$this->move( $post_id, 'draft' );
+		$wpdb->update( $wpdb->posts, [ 'post_status' => 'publish' ], [ 'ID' => $post_id ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$unpublish = function ( $check, $object_id, $meta_key ) use ( $post_id, $wpdb, &$unpublish ) {
+			if ( $post_id === (int) $object_id && '_hyve_withdrawn' === $meta_key ) {
+				remove_filter( 'delete_post_metadata', $unpublish, 10 );
+				// Another request unpublishes and withdraws the post.
+				$wpdb->update( $wpdb->posts, [ 'post_status' => 'draft' ], [ 'ID' => $post_id ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+				DB_Table::instance()->withdraw_sources( [ $post_id ] );
+			}
+			return $check;
+		};
+		add_filter( 'delete_post_metadata', $unpublish, 10, 3 );
+
+		DB_Table::instance()->restore_source( $post_id );
+		remove_filter( 'delete_post_metadata', $unpublish, 10 );
+
+		wp_cache_delete( $post_id, 'post_meta' );
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_withdrawn', true ) );
+		$this->assertSame( '', get_post_meta( $post_id, '_hyve_added', true ) );
+	}
+
+	/**
+	 * A withdrawal stopped after it removed the indexed flag leaves the
+	 * post withdrawn, so republishing restores it.
+	 */
+	public function test_withdrawal_stopped_midway_leaves_the_post_restorable() {
+		$post_id = $this->indexed_post( 'Stopped text.' );
+		$stop    = function ( $meta_ids, $object_id, $meta_key ) {
+			if ( '_hyve_added' === $meta_key ) {
+				throw new RuntimeException( 'request stopped' );
+			}
+		};
+		add_action( 'deleted_post_meta', $stop, 10, 3 );
+
+		try {
+			DB_Table::instance()->withdraw_sources( [ $post_id ] );
+		} catch ( RuntimeException $e ) {
+			$this->assertSame( 'request stopped', $e->getMessage() );
+		}
+		remove_action( 'deleted_post_meta', $stop, 10 );
+
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_withdrawn', true ) );
+	}
+
+	/**
 	 * Connect: the delete retry keeps its ids queued when a restored
 	 * source's re-index flag can't be written.
 	 */
