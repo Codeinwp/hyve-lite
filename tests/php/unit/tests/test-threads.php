@@ -205,6 +205,81 @@ class Test_Threads extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Render a feed template as core does for a feed request.
+	 *
+	 * @param string $feed     Feed query value.
+	 * @param string $template Template file under wp-includes.
+	 *
+	 * @return string
+	 */
+	private function render_feed( $feed, $template ) {
+		$this->go_to( home_url( '/?feed=' . $feed ) );
+
+		ob_start();
+		try {
+			// Feed templates send headers, which fail under the CLI.
+			@require ABSPATH . 'wp-includes/' . $template; // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		} finally {
+			$output = (string) ob_get_clean();
+		}
+
+		return $output;
+	}
+
+	/**
+	 * Comment feeds don't print a pre-fix thread's message-based guid.
+	 */
+	public function test_comment_feeds_hide_stored_message_guid() {
+		global $wpdb;
+
+		$record_id = Threads::create_thread(
+			self::VISITOR_MESSAGE,
+			[
+				'thread_id' => 'conv_guid',
+				'sender'    => 'user',
+				'message'   => self::VISITOR_MESSAGE,
+			]
+		);
+
+		$slug = sanitize_title( self::VISITOR_MESSAGE );
+
+		$wpdb->update(
+			$wpdb->posts,
+			[
+				'post_name' => $slug,
+				'guid'      => home_url( '/threads/' . $slug . '/' ),
+			],
+			[ 'ID' => $record_id ]
+		);
+		clean_post_cache( $record_id );
+
+		$comment_id = self::factory()->comment->create(
+			[
+				'comment_post_ID'  => $record_id,
+				'comment_approved' => '1',
+				'comment_content'  => 'probe',
+			]
+		);
+
+		wp_set_current_user( 0 );
+
+		$outputs = [
+			'guid' => (string) get_comment_guid( $comment_id ),
+			'rss2' => $this->render_feed( 'comments-rss2', 'feed-rss2-comments.php' ),
+			'atom' => $this->render_feed( 'comments-atom', 'feed-atom-comments.php' ),
+		];
+
+		$this->assertStringContainsString( '#comment-' . $comment_id, $outputs['rss2'] );
+		$this->assertStringContainsString( '#comment-' . $comment_id, $outputs['atom'] );
+
+		foreach ( $outputs as $label => $output ) {
+			foreach ( [ 'sam', 'dummy', 'refund', '77120' ] as $word ) {
+				$this->assertStringNotContainsString( $word, $output, $label );
+			}
+		}
+	}
+
+	/**
 	 * Comments on an ordinary post are unaffected.
 	 */
 	public function test_comments_on_regular_post_still_work() {

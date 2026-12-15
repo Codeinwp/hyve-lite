@@ -26,6 +26,25 @@ class Threads {
 		add_filter( 'comments_open', [ $this, 'close_comments' ], 10, 2 );
 		add_filter( 'pings_open', [ $this, 'close_comments' ], 10, 2 );
 		add_filter( 'the_title', [ $this, 'hide_title' ], 10, 2 );
+		add_filter( 'get_the_guid', [ $this, 'hide_guid' ], 10, 2 );
+	}
+
+	/**
+	 * Serve a thread's guid as its ID-based permalink. Threads stored before the
+	 * rewrite was removed keep a guid built from the visitor's message, which
+	 * comment feeds print.
+	 *
+	 * @param string $guid    Stored guid.
+	 * @param int    $post_id Post ID.
+	 *
+	 * @return string
+	 */
+	public function hide_guid( $guid, $post_id ) {
+		if ( $post_id && 'hyve_threads' === get_post_type( $post_id ) ) {
+			return (string) get_permalink( $post_id );
+		}
+
+		return $guid;
 	}
 
 	/**
