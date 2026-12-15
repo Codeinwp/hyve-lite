@@ -369,6 +369,9 @@ class Test_Threads extends WP_UnitTestCase {
 		$GLOBALS['wpdb']->update( $GLOBALS['wpdb']->posts, [ 'post_parent' => $stored[0] ], [ 'ID' => $page ] );
 		clean_post_cache( $page );
 
+		add_post_meta( $stored[0], '_wp_old_slug', sanitize_title( self::VISITOR_MESSAGE ) );
+		add_post_meta( $stored[1], '_wp_desired_post_slug', sanitize_title( self::VISITOR_MESSAGE ) );
+
 		wp_clear_scheduled_hook( Threads::MIGRATE_TITLES_HOOK );
 
 		require_once dirname( __DIR__, 4 ) . '/vendor/codeinwp/themeisle-sdk/src/Modules/Abstract_Migration.php';
@@ -395,6 +398,8 @@ class Test_Threads extends WP_UnitTestCase {
 			$this->assertSame( 'Chat thread', $post->post_title );
 			$this->assertStringStartsWith( 'thread-', $post->post_name );
 			$this->assertSame( (string) get_permalink( $record_id ), $post->guid );
+			$this->assertFalse( metadata_exists( 'post', $record_id, '_wp_old_slug' ) );
+			$this->assertFalse( metadata_exists( 'post', $record_id, '_wp_desired_post_slug' ) );
 			$this->assertSame( self::VISITOR_MESSAGE, get_post_meta( $record_id, '_hyve_thread_title', true ) );
 		}
 

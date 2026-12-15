@@ -148,6 +148,10 @@ class Threads {
 				]
 			);
 
+			// Core's slug backups hold the old message slug; threads have no rewrite to redirect.
+			delete_post_meta( $post_id, '_wp_old_slug' );
+			delete_post_meta( $post_id, '_wp_desired_post_slug' );
+
 			clean_post_cache( $post_id );
 		}
 
