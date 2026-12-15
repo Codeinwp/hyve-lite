@@ -1789,9 +1789,13 @@ class API extends BaseAPI {
 				return $refuse( Hyve_Connect::user_message( $deleted ) );
 			}
 
-			// Recorded before the mode flips, so a re-enable always sees it.
+			// Recorded before the mode flips, so a re-enable always sees it;
+			// unrecorded, nothing would delete the hosted copy later.
+			if ( ! $this->table->connect_mark_wipe_pending() ) {
+				return $refuse( __( "Hyve Connect can't be reached, and your knowledge base there couldn't be scheduled for deletion. Try again later.", 'hyve-lite' ) );
+			}
+
 			$wipe_pending = true;
-			$this->table->connect_mark_wipe_pending();
 		}
 
 		// The wipe, done or pending, covers every queued per-source delete.

@@ -495,6 +495,26 @@ class ConnectDisconnectOutageTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Clear during an outage stays connected when the pending wipe can't be
+	 * stored: nothing would delete the hosted copy later.
+	 */
+	public function test_clear_is_refused_when_the_pending_wipe_is_not_stored() {
+		$this->connected_site();
+		$this->platform = 'down';
+		$fail           = function ( $value, $old_value ) {
+			return $old_value;
+		};
+		add_filter( 'pre_update_option_' . DB_Table::CONNECT_WIPE_OPTION, $fail, 10, 2 );
+
+		$response = $this->disconnect( 'clear' );
+		remove_filter( 'pre_update_option_' . DB_Table::CONNECT_WIPE_OPTION, $fail, 10 );
+
+		$this->assertSame( Hyve_Connect::MODE_CONNECT, $this->mode() );
+		$this->assertNotEmpty( $response['error'] );
+		$this->assertFalse( DB_Table::instance()->connect_wipe_pending() );
+	}
+
+	/**
 	 * A pending wipe whose retry was lost is scheduled again by the update cron.
 	 */
 	public function test_lost_wipe_retry_is_scheduled_again() {

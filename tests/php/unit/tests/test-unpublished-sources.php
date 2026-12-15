@@ -997,6 +997,31 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Connect: a delete retry stopped right after its acknowledgement has
+	 * already flagged the restored source for upload.
+	 */
+	public function test_connect_delete_retry_flags_a_restored_source_before_acknowledging() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		$post_id = self::factory()->post->create();
+		update_post_meta( $post_id, '_hyve_added', 1 );
+		update_post_meta( $post_id, '_hyve_connect_synced_hash', 'HASH' );
+		update_option( DB_Table::CONNECT_DELETE_OPTION, [ $post_id ] );
+		$stop = function () {
+			throw new RuntimeException( 'request stopped' );
+		};
+		add_action( 'delete_option_' . DB_Table::CONNECT_DELETE_OPTION, $stop );
+
+		try {
+			DB_Table::instance()->connect_run_deletes();
+		} catch ( RuntimeException $e ) {
+			$this->assertSame( 'request stopped', $e->getMessage() );
+		}
+		remove_action( 'delete_option_' . DB_Table::CONNECT_DELETE_OPTION, $stop );
+
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_needs_update', true ) );
+	}
+
+	/**
 	 * Connect: a source withdrawn while its batch upload is in flight has
 	 * the late copy deleted instead of being marked synced.
 	 */

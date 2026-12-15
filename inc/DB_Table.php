@@ -2677,6 +2677,9 @@ class DB_Table {
 			return;
 		}
 
+		// Flagged first: a request stopped after the acknowledgement keeps the duty.
+		$this->requeue_restored( $pending );
+
 		// Acknowledge only what was sent: ids queued meanwhile stay queued.
 		wp_cache_delete( self::CONNECT_DELETE_OPTION, 'options' );
 		wp_cache_delete( 'alloptions', 'options' );
@@ -2689,7 +2692,6 @@ class DB_Table {
 			update_option( self::CONNECT_DELETE_OPTION, $left );
 		}
 
-		$this->requeue_restored( $pending );
 		Hyve_Connect::flush_stats();
 	}
 
@@ -2759,12 +2761,19 @@ class DB_Table {
 	/**
 	 * Remember that the hosted copy could not be deleted, and retry later.
 	 *
-	 * @return void
+	 * @return bool Whether the pending wipe is stored.
 	 */
 	public function connect_mark_wipe_pending() {
 		update_option( self::CONNECT_WIPE_OPTION, [ 'attempts' => 0 ], false );
+
+		if ( ! $this->connect_wipe_pending() ) {
+			return false;
+		}
+
 		wp_clear_scheduled_hook( self::CONNECT_WIPE_HOOK );
 		wp_schedule_single_event( time() + 5 * MINUTE_IN_SECONDS, self::CONNECT_WIPE_HOOK );
+
+		return true;
 	}
 
 	/**
