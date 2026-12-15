@@ -505,6 +505,8 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 
 		$this->move( $withdrawn, 'draft' );
 
+		// The response carries the assembled context for an administrator only.
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
 		$request = new WP_REST_Request( 'POST', '/hyve/v1/chat' );
 		$request->set_param( 'message', 'What is the launch code?' );
 		$request->set_param( 'thread_id', 'conv_local' );
@@ -1182,6 +1184,8 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 			return 20;
 		};
 		add_filter( 'hyve_chat_context_token_limit', $budget );
+		// The response carries the assembled context for an administrator only.
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
 		$request = new WP_REST_Request( 'POST', '/hyve/v1/chat' );
 		$request->set_param( 'message', 'What is the launch code?' );
 		$request->set_param( 'thread_id', 'conv_local' );
@@ -1257,6 +1261,8 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 			return 20;
 		};
 		add_filter( 'hyve_chat_context_token_limit', $budget );
+		// The response carries the assembled context for an administrator only.
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
 		$request = new WP_REST_Request( 'POST', '/hyve/v1/chat' );
 		$request->set_param( 'message', 'What is the launch code?' );
 		$request->set_param( 'thread_id', 'conv_local' );
@@ -1491,5 +1497,81 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 		DB_Table::instance()->withdraw_sources( [ $post_id ] );
 
 		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_needs_update', true ) );
+	}
+
+	/**
+	 * A permanently deleted attachment leaves the knowledge base.
+	 */
+	public function test_permanently_deleted_attachment_is_removed() {
+		$attachment = self::factory()->attachment->create_object(
+			[
+				'file'           => 'guide.pdf',
+				'post_mime_type' => 'application/pdf',
+			]
+		);
+		DB_Table::instance()->insert(
+			[
+				'post_id'      => $attachment,
+				'post_title'   => 'Guide',
+				'post_content' => 'The guide covers HYVEGUIDE12.',
+				'embeddings'   => wp_json_encode( [ 1.0, 0.0, 0.0 ] ),
+				'token_count'  => 6,
+				'post_status'  => 'processed',
+				'storage'      => 'WordPress',
+			]
+		);
+		update_post_meta( $attachment, '_hyve_added', 1 );
+
+		wp_delete_attachment( $attachment, true );
+
+		$this->assertSame( 0, $this->rows( $attachment ) );
+	}
+
+	/**
+	 * Connect: a manual Sync whose reconcile deletes orphans uploads again a
+	 * source added after it read the local manifest (the platform saw it as
+	 * an orphan).
+	 */
+	public function test_connect_sync_reconcile_requeues_a_source_added_meanwhile() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		$kept = self::factory()->post->create();
+		update_post_meta( $kept, '_hyve_added', 1 );
+		update_post_meta( $kept, '_hyve_connect_synced_hash', 'HASH' );
+		$late  = self::factory()->post->create();
+		$calls = 0;
+		$fake  = function ( $pre, $args ) use ( $late, &$calls ) {
+			$body = json_decode( (string) $args['body'], true );
+			if ( 'reconcile' !== ( $body['action'] ?? '' ) ) {
+				return $pre;
+			}
+			$data = [];
+			if ( isset( $body['bucket_hashes'] ) ) {
+				$data = [ 'differing_buckets' => [ Hyve_Connect::kb_bucket_of( $late ) ] ];
+			} elseif ( isset( $body['buckets'] ) ) {
+				++$calls;
+				// Republished and uploaded by other requests; the platform
+				// deletes it as an orphan of this bucket.
+				update_post_meta( $late, '_hyve_added', 1 );
+				update_post_meta( $late, '_hyve_connect_synced_hash', 'NEW' );
+				$data = [
+					'stale'   => [],
+					'missing' => [],
+				];
+			}
+			return [
+				'response' => [ 'code' => 200 ],
+				'body'     => "event: job_complete\ndata: " . wp_json_encode( $data ) . "\n\n",
+			];
+		};
+		// After the class's own fake, so this answer wins.
+		add_filter( 'pre_http_request', $fake, 20, 2 );
+
+		DB_Table::instance()->connect_reconcile();
+		remove_filter( 'pre_http_request', $fake, 20 );
+
+		$this->assertSame( 1, $calls );
+		$this->assertSame( '', get_post_meta( $late, '_hyve_connect_synced_hash', true ) );
+		$this->assertSame( '1', get_post_meta( $late, '_hyve_needs_update', true ) );
+		$this->assertSame( 'HASH', get_post_meta( $kept, '_hyve_connect_synced_hash', true ) );
 	}
 }

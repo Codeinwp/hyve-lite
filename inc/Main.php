@@ -60,6 +60,8 @@ class Main {
 		add_filter( 'user_has_cap', [ $this, 'grant_message_capabilities' ] );
 		add_action( 'save_post', [ $this, 'update_meta' ], 10, 3 );
 		add_action( 'before_delete_post', [ $this, 'delete_post' ] );
+		// Deleting an attachment permanently skips before_delete_post.
+		add_action( 'delete_attachment', [ $this, 'delete_post' ] );
 		add_action( 'transition_post_status', [ $this, 'update_status' ], 10, 3 );
 		// Attachments get no status transition; trash and untrash still fire these.
 		add_action( 'trashed_post', [ $this, 'update_attachment_status' ] );

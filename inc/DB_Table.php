@@ -2694,6 +2694,36 @@ class DB_Table {
 	}
 
 	/**
+	 * Upload again the sources indexed after a reconcile read its manifest:
+	 * the platform deleted them as orphans (within the given buckets).
+	 *
+	 * @param array<array{id: int, hash: string}> $manifest The manifest the reconcile sent.
+	 * @param array<int, int>|null                $buckets  Bucket => index of the buckets it covered, or null for all.
+	 *
+	 * @return void
+	 */
+	private function connect_requeue_added_since( array $manifest, $buckets = null ) {
+		$known = array_flip( array_map( 'intval', array_column( $manifest, 'id' ) ) );
+		$added = $this->connect_source_ids(
+			[
+				[
+					'key'     => '_hyve_added',
+					'compare' => 'EXISTS',
+				],
+			]
+		);
+
+		$late = array_filter(
+			array_map( 'intval', $added ),
+			static function ( $post_id ) use ( $known, $buckets ) {
+				return ! isset( $known[ $post_id ] ) && ( null === $buckets || isset( $buckets[ Hyve_Connect::kb_bucket_of( $post_id ) ] ) );
+			}
+		);
+
+		$this->requeue_restored( array_values( $late ) );
+	}
+
+	/**
 	 * Index again the sources added back to the knowledge base while their
 	 * hosted or Qdrant delete was in flight: the delete removed the new copy.
 	 *
@@ -2963,17 +2993,7 @@ class DB_Table {
 				return $deleted;
 			}
 
-			// Anything indexed now was added after the manifest was read.
-			$this->requeue_restored(
-				$this->connect_source_ids(
-					[
-						[
-							'key'     => '_hyve_added',
-							'compare' => 'EXISTS',
-						],
-					]
-				)
-			);
+			$this->connect_requeue_added_since( $manifest );
 
 			$this->connect_clear_blocked_state( $was_blocked );
 			return true;
@@ -3013,6 +3033,8 @@ class DB_Table {
 		if ( is_wp_error( $diff ) ) {
 			return $diff;
 		}
+
+		$this->connect_requeue_added_since( $manifest, $scope );
 
 		// Stale (changed) + missing (never landed) -> re-push. Unmark them so the
 		// sync job picks exactly these up, then kick it.
