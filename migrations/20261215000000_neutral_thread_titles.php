@@ -17,12 +17,12 @@ if ( ! defined( 'ABSPATH' ) ) {
 return new class() extends \ThemeisleSDK\Modules\Abstract_Migration {
 
 	/**
-	 * Only when a thread still stores its message as the title.
+	 * Only when a thread still stores a message-based title, slug or slug backup.
 	 *
 	 * @return bool
 	 */
 	public function should_run() {
-		return \ThemeIsle\HyveLite\Threads::has_stored_titles();
+		return \ThemeIsle\HyveLite\Threads::has_legacy_threads();
 	}
 
 	/**

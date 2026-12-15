@@ -59,14 +59,57 @@ class Threads {
 	}
 
 	/**
-	 * Whether any thread still stores the visitor's message as its title.
+	 * Core's slug backup meta keys, which can hold an old message-based slug.
+	 */
+	private const SLUG_BACKUP_KEYS = [ '_wp_old_slug', '_wp_desired_post_slug' ];
+
+	/**
+	 * Whether any thread still stores a message-based title or slug, or a slug backup.
 	 *
 	 * @return bool
 	 */
-	public static function has_stored_titles() {
+	public static function has_legacy_threads() {
+		return [] !== self::find_legacy_rows( 1 ) || [] !== self::find_slug_backups( 1 );
+	}
+
+	/**
+	 * Threads whose title isn't neutral or whose slug isn't an opaque `thread-` one.
+	 *
+	 * @param int $limit Rows to return.
+	 *
+	 * @return array<int, object{ID: string, post_title: string, post_name: string}>
+	 */
+	private static function find_legacy_rows( $limit ) {
 		global $wpdb;
 
-		return (bool) $wpdb->get_var( $wpdb->prepare( "SELECT ID FROM %i WHERE post_type = 'hyve_threads' AND post_title <> %s LIMIT 1", $wpdb->posts, self::NEUTRAL_TITLE ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off migration check.
+		/**
+		 * Legacy threads.
+		 *
+		 * @var array<int, object{ID: string, post_title: string, post_name: string}> $rows
+		 */
+		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT ID, post_title, post_name FROM %i WHERE post_type = 'hyve_threads' AND ( post_title <> %s OR post_name NOT LIKE %s ) ORDER BY ID LIMIT %d", $wpdb->posts, self::NEUTRAL_TITLE, 'thread-%', $limit ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off migration.
+
+		return $rows;
+	}
+
+	/**
+	 * Threads that still hold a slug backup, whatever their title.
+	 *
+	 * @param int $limit Rows to return.
+	 *
+	 * @return array<int, string>
+	 */
+	private static function find_slug_backups( $limit ) {
+		global $wpdb;
+
+		/**
+		 * Thread IDs.
+		 *
+		 * @var array<int, string> $ids
+		 */
+		$ids = $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT m.post_id FROM %i m INNER JOIN %i p ON p.ID = m.post_id WHERE p.post_type = 'hyve_threads' AND m.meta_key IN ( %s, %s ) LIMIT %d", $wpdb->postmeta, $wpdb->posts, self::SLUG_BACKUP_KEYS[0], self::SLUG_BACKUP_KEYS[1], $limit ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off migration.
+
+		return $ids;
 	}
 
 	/**
@@ -79,8 +122,8 @@ class Threads {
 	}
 
 	/**
-	 * Move the message out of the title, slug and guid of threads stored before
-	 * titles were neutral. Runs batches until none remain or the time budget
+	 * Move the message out of the title, slug, guid and slug backups of threads
+	 * stored before titles were neutral. Runs batches until none remain or the time budget
 	 * is spent, then schedules the rest on cron.
 	 *
 	 * @param int $limit  Threads per batch.
@@ -116,24 +159,24 @@ class Threads {
 	private static function migrate_title_batch( $limit, &$full ) {
 		global $wpdb;
 
-		/**
-		 * Threads to migrate.
-		 *
-		 * @var array<int, object{ID: string, post_title: string}> $rows
-		 */
-		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT ID, post_title FROM %i WHERE post_type = 'hyve_threads' AND post_title <> %s ORDER BY ID LIMIT %d", $wpdb->posts, self::NEUTRAL_TITLE, $limit ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off migration.
-
+		$rows     = self::find_legacy_rows( $limit );
 		$migrated = 0;
 
 		foreach ( $rows as $row ) {
 			$post_id = (int) $row->ID;
+
+			// Core's slug backups hold the old message slug; threads have no rewrite to redirect.
+			foreach ( self::SLUG_BACKUP_KEYS as $key ) {
+				delete_post_meta( $post_id, $key );
+			}
 
 			// A run that stopped after this step keeps the message it already moved.
 			if ( ! metadata_exists( 'post', $post_id, '_hyve_thread_title' ) ) {
 				add_post_meta( $post_id, '_hyve_thread_title', wp_slash( wp_strip_all_tags( $row->post_title ) ), true );
 			}
 
-			// Matching the old title skips a thread another run already changed.
+			// The row is changed last, so a run that stops earlier selects it again.
+			// Matching the old values skips a thread another run already changed.
 			$migrated += (int) $wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off migration; the cache is cleaned below.
 				$wpdb->posts,
 				[
@@ -145,19 +188,25 @@ class Threads {
 				[
 					'ID'         => $post_id,
 					'post_title' => $row->post_title,
+					'post_name'  => $row->post_name,
 				]
 			);
-
-			// Core's slug backups hold the old message slug; threads have no rewrite to redirect.
-			delete_post_meta( $post_id, '_wp_old_slug' );
-			delete_post_meta( $post_id, '_wp_desired_post_slug' );
 
 			clean_post_cache( $post_id );
 		}
 
-		$full = count( $rows ) === $limit;
+		// Backups left on threads the query above no longer selects.
+		$backups = self::find_slug_backups( $limit );
 
-		return $migrated;
+		foreach ( $backups as $post_id ) {
+			foreach ( self::SLUG_BACKUP_KEYS as $key ) {
+				delete_post_meta( (int) $post_id, $key );
+			}
+		}
+
+		$full = count( $rows ) === $limit || count( $backups ) === $limit;
+
+		return $migrated + count( $backups );
 	}
 
 	/**

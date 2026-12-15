@@ -440,8 +440,61 @@ class Test_Threads extends WP_UnitTestCase {
 		wp_clear_scheduled_hook( Threads::MIGRATE_TITLES_HOOK );
 
 		$this->assertSame( 5, Threads::migrate_stored_titles( 2 ) );
-		$this->assertFalse( Threads::has_stored_titles() );
+		$this->assertFalse( Threads::has_legacy_threads() );
 		$this->assertFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
+	}
+
+	/**
+	 * Threads already titled "Chat thread" still lose a message slug and slug backups.
+	 */
+	public function test_migration_cleans_already_neutral_threads() {
+		$slug = sanitize_title( self::VISITOR_MESSAGE );
+
+		// Renamed through XML-RPC before the fix.
+		$renamed = self::factory()->post->create(
+			[
+				'post_type'   => 'hyve_threads',
+				'post_title'  => 'Chat thread',
+				'post_name'   => $slug,
+				'post_status' => 'publish',
+				'guid'        => home_url( '/threads/' . $slug . '/' ),
+			]
+		);
+
+		// A run that stopped after the row update.
+		$interrupted = Threads::create_thread(
+			self::VISITOR_MESSAGE,
+			[
+				'thread_id' => 'conv_cut',
+				'sender'    => 'user',
+				'message'   => self::VISITOR_MESSAGE,
+			]
+		);
+
+		foreach ( [ $renamed, $interrupted ] as $record_id ) {
+			add_post_meta( $record_id, '_wp_old_slug', $slug );
+			add_post_meta( $record_id, '_wp_desired_post_slug', $slug );
+		}
+
+		$this->assertTrue( Threads::has_legacy_threads() );
+
+		Threads::migrate_stored_titles();
+
+		$this->assertFalse( Threads::has_legacy_threads() );
+
+		foreach ( [ $renamed, $interrupted ] as $record_id ) {
+			$post = get_post( $record_id );
+
+			$this->assertStringStartsWith( 'thread-', $post->post_name );
+			$this->assertFalse( metadata_exists( 'post', $record_id, '_wp_old_slug' ) );
+			$this->assertFalse( metadata_exists( 'post', $record_id, '_wp_desired_post_slug' ) );
+
+			foreach ( [ 'sam', 'dummy', 'refund', '77120' ] as $word ) {
+				$this->assertStringNotContainsString( $word, $post->guid );
+			}
+		}
+
+		$this->assertSame( self::VISITOR_MESSAGE, get_post_meta( $interrupted, '_hyve_thread_title', true ) );
 	}
 
 	/**
