@@ -17,6 +17,16 @@ class Threads {
 	public const MESSAGES_COUNT_TRANSIENT = 'hyve_messages_count';
 
 	/**
+	 * The title stored on every thread. The visitor's message is kept in meta.
+	 */
+	public const NEUTRAL_TITLE = 'Chat thread';
+
+	/**
+	 * Cron hook that moves stored messages out of older thread titles.
+	 */
+	public const MIGRATE_TITLES_HOOK = 'hyve_migrate_thread_titles';
+
+	/**
 	 * Constructor.
 	 */
 	public function __construct() {
@@ -28,6 +38,79 @@ class Threads {
 		add_filter( 'the_title', [ $this, 'hide_title' ], 10, 2 );
 		add_filter( 'get_the_guid', [ $this, 'hide_guid' ], 10, 2 );
 		add_filter( 'wp_insert_post_parent', [ $this, 'reject_thread_parent' ], 10, 3 );
+		add_action( self::MIGRATE_TITLES_HOOK, [ self::class, 'run_title_migration' ] );
+	}
+
+	/**
+	 * Whether any thread still stores the visitor's message as its title.
+	 *
+	 * @return bool
+	 */
+	public static function has_stored_titles() {
+		global $wpdb;
+
+		return (bool) $wpdb->get_var( $wpdb->prepare( "SELECT ID FROM %i WHERE post_type = 'hyve_threads' AND post_title <> %s LIMIT 1", $wpdb->posts, self::NEUTRAL_TITLE ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off migration check.
+	}
+
+	/**
+	 * Cron callback for the next title migration batch.
+	 *
+	 * @return void
+	 */
+	public static function run_title_migration() {
+		self::migrate_stored_titles();
+	}
+
+	/**
+	 * Move the message out of the title and slug of threads stored before
+	 * titles were neutral, one batch per run. Schedules the next batch.
+	 *
+	 * @param int $limit Threads per batch.
+	 *
+	 * @return int Threads migrated.
+	 */
+	public static function migrate_stored_titles( $limit = 100 ) {
+		global $wpdb;
+
+		/**
+		 * Threads to migrate.
+		 *
+		 * @var array<int, object{ID: string, post_title: string}> $rows
+		 */
+		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT ID, post_title FROM %i WHERE post_type = 'hyve_threads' AND post_title <> %s ORDER BY ID LIMIT %d", $wpdb->posts, self::NEUTRAL_TITLE, $limit ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off migration.
+
+		$migrated = 0;
+
+		foreach ( $rows as $row ) {
+			$post_id = (int) $row->ID;
+
+			// A run that stopped after this step keeps the message it already moved.
+			if ( ! metadata_exists( 'post', $post_id, '_hyve_thread_title' ) ) {
+				add_post_meta( $post_id, '_hyve_thread_title', wp_slash( wp_strip_all_tags( $row->post_title ) ), true );
+			}
+
+			// Matching the old title skips a thread another run already changed.
+			$migrated += (int) $wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- One-off migration; the cache is cleaned below.
+				$wpdb->posts,
+				[
+					'post_title' => self::NEUTRAL_TITLE,
+					'post_name'  => 'thread-' . wp_generate_uuid4(),
+				],
+				[
+					'ID'         => $post_id,
+					'post_title' => $row->post_title,
+				]
+			);
+
+			clean_post_cache( $post_id );
+		}
+
+		// A full batch that changed nothing would select the same rows forever.
+		if ( count( $rows ) === $limit && $migrated > 0 && ! wp_next_scheduled( self::MIGRATE_TITLES_HOOK ) ) {
+			wp_schedule_single_event( time(), self::MIGRATE_TITLES_HOOK );
+		}
+
+		return $migrated;
 	}
 
 	/**
@@ -332,7 +415,7 @@ class Threads {
 			[
 				// Core reads the stored title in places no filter reaches, so the
 				// message is kept in meta and shown through hide_title().
-				'post_title'     => 'Chat thread',
+				'post_title'     => self::NEUTRAL_TITLE,
 				'post_content'   => '',
 				'post_status'    => 'publish',
 				'post_type'      => 'hyve_threads',

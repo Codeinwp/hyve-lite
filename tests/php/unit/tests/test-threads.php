@@ -333,6 +333,107 @@ class Test_Threads extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Store a thread as releases before the neutral title did.
+	 *
+	 * @return int
+	 */
+	private function create_stored_thread() {
+		return self::factory()->post->create(
+			[
+				'post_type'   => 'hyve_threads',
+				'post_title'  => self::VISITOR_MESSAGE,
+				'post_name'   => sanitize_title( self::VISITOR_MESSAGE ),
+				'post_status' => 'publish',
+			]
+		);
+	}
+
+	/**
+	 * The migration moves stored messages out of thread titles and slugs, a batch at a time.
+	 */
+	public function test_migration_neutralises_stored_titles() {
+		$stored = [ $this->create_stored_thread(), $this->create_stored_thread(), $this->create_stored_thread() ];
+		$new    = Threads::create_thread(
+			'Already neutral',
+			[
+				'thread_id' => 'conv_new',
+				'sender'    => 'user',
+				'message'   => 'Already neutral',
+			]
+		);
+		$page   = self::factory()->post->create( [ 'post_type' => 'page' ] );
+
+		$GLOBALS['wpdb']->update( $GLOBALS['wpdb']->posts, [ 'post_parent' => $stored[0] ], [ 'ID' => $page ] );
+		clean_post_cache( $page );
+
+		wp_clear_scheduled_hook( Threads::MIGRATE_TITLES_HOOK );
+
+		require_once dirname( __DIR__, 4 ) . '/vendor/codeinwp/themeisle-sdk/src/Modules/Abstract_Migration.php';
+
+		$migration = require dirname( __DIR__, 4 ) . '/migrations/20261215000000_neutral_thread_titles.php';
+
+		$this->assertTrue( $migration->should_run() );
+
+		$this->assertSame( 2, Threads::migrate_stored_titles( 2 ) );
+		$this->assertNotFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
+
+		wp_clear_scheduled_hook( Threads::MIGRATE_TITLES_HOOK );
+
+		$this->assertSame( 1, Threads::migrate_stored_titles( 2 ) );
+		$this->assertFalse( wp_next_scheduled( Threads::MIGRATE_TITLES_HOOK ) );
+		$this->assertSame( 0, Threads::migrate_stored_titles( 2 ) );
+		$this->assertFalse( $migration->should_run() );
+
+		$this->assertSame( 'Already neutral', get_post_meta( $new, '_hyve_thread_title', true ) );
+
+		foreach ( $stored as $record_id ) {
+			$post = get_post( $record_id );
+
+			$this->assertSame( 'Chat thread', $post->post_title );
+			$this->assertStringStartsWith( 'thread-', $post->post_name );
+			$this->assertSame( self::VISITOR_MESSAGE, get_post_meta( $record_id, '_hyve_thread_title', true ) );
+		}
+
+		wp_set_current_user( 0 );
+
+		$block = render_block(
+			[
+				'blockName'    => 'core/navigation',
+				'attrs'        => [ 'ref' => $stored[0] ],
+				'innerBlocks'  => [],
+				'innerHTML'    => '',
+				'innerContent' => [],
+			]
+		);
+
+		$this->register_post_type_with_permalinks( '/%postname%/' );
+		$page_link = (string) get_permalink( $page );
+		$this->register_post_type_with_permalinks( '' );
+
+		foreach ( [ 'sam', 'dummy', 'refund', '77120' ] as $word ) {
+			$this->assertStringNotContainsString( $word, $block );
+			$this->assertStringNotContainsString( $word, $page_link );
+		}
+
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+
+		$this->assertSame( self::VISITOR_MESSAGE, get_the_title( $stored[0] ) );
+	}
+
+	/**
+	 * A batch run twice at once doesn't overwrite a moved message.
+	 */
+	public function test_migration_keeps_moved_message() {
+		$record_id = $this->create_stored_thread();
+
+		Threads::migrate_stored_titles();
+		Threads::migrate_stored_titles();
+
+		$this->assertSame( self::VISITOR_MESSAGE, get_post_meta( $record_id, '_hyve_thread_title', true ) );
+		$this->assertCount( 1, get_post_meta( $record_id, '_hyve_thread_title', false ) );
+	}
+
+	/**
 	 * Comments on an ordinary post are unaffected.
 	 */
 	public function test_comments_on_regular_post_still_work() {
