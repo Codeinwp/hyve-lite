@@ -563,7 +563,7 @@ class Threads {
 	 * @return int
 	 */
 	public static function create_thread( $title, $data ) {
-		// A whole long message would not fit the title column, and the insert would fail.
+		// Keep the title short; the whole message stays in the transcript.
 		if ( mb_strlen( $title ) > self::TITLE_MAX_CHARS ) {
 			$title = wp_html_excerpt( $title, self::TITLE_MAX_CHARS, '…' );
 		}

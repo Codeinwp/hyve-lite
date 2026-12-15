@@ -64,7 +64,10 @@ class Test_Threads extends WP_UnitTestCase {
 
 		$this->assertGreaterThan( 0, $post_id );
 
-		$title = get_post( $post_id )->post_title;
+		// The stored title is neutral; the shortened message lives in meta.
+		$this->assertSame( Threads::NEUTRAL_TITLE, get_post( $post_id )->post_title );
+
+		$title = get_post_meta( $post_id, '_hyve_thread_title', true );
 
 		$this->assertLessThanOrEqual( Threads::TITLE_MAX_CHARS + 1, mb_strlen( html_entity_decode( $title ) ) );
 		$this->assertStringStartsWith( str_repeat( 'a', Threads::TITLE_MAX_CHARS - 1 ), $title );
@@ -80,7 +83,7 @@ class Test_Threads extends WP_UnitTestCase {
 			]
 		);
 
-		$this->assertSame( 'Hello', get_post( $short )->post_title );
+		$this->assertSame( 'Hello', get_post_meta( $short, '_hyve_thread_title', true ) );
 	}
 
 	/**
