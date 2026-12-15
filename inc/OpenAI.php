@@ -1472,12 +1472,13 @@ PROMPT;
 	 * Uses a raw cURL request because `wp_remote_*` cannot read the response
 	 * body incrementally. Each text delta is passed to `$on_delta` as it
 	 * arrives; the fully assembled text and response id are returned at the end.
+	 * `complete` is false for a reply cut off before `response.completed`.
 	 *
 	 * @param array<array<string, mixed>> $items        Input items.
 	 * @param string                      $conversation Conversation id.
 	 * @param callable                    $on_delta     Receives each text delta (string).
 	 *
-	 * @return array{id:string,text:string,tool_calls:array<int,array{call_id:string,name:string,arguments:string}>,usage:object|null}|\WP_Error
+	 * @return array{id:string,text:string,tool_calls:array<int,array{call_id:string,name:string,arguments:string}>,usage:object|null,complete:bool}|\WP_Error
 	 */
 	public function stream_response( $items, $conversation, $on_delta ) {
 		if ( ! $this->api_key ) {
@@ -1503,8 +1504,9 @@ PROMPT;
 		$stream_err  = null;
 		$tool_calls  = [];
 		$usage       = null;
+		$complete    = false;
 
-		$write = function ( $ch, $chunk ) use ( &$sse_buffer, &$assembled, &$response_id, &$stream_err, &$tool_calls, &$usage, $on_delta ) {
+		$write = function ( $ch, $chunk ) use ( &$sse_buffer, &$assembled, &$response_id, &$stream_err, &$tool_calls, &$usage, &$complete, $on_delta ) {
 			$sse_buffer .= $chunk;
 
 			while ( false !== ( $pos = strpos( $sse_buffer, "\n\n" ) ) ) {
@@ -1545,6 +1547,10 @@ PROMPT;
 				// usage; kept for the per-message debug trace.
 				if ( isset( $event->response->usage ) ) {
 					$usage = $event->response->usage;
+				}
+
+				if ( 'response.completed' === $event->type ) {
+					$complete = true;
 				}
 
 				if ( 'response.output_text.delta' === $event->type && isset( $event->delta ) && is_string( $event->delta ) ) {
@@ -1621,6 +1627,8 @@ PROMPT;
 			'text'       => $assembled,
 			'tool_calls' => $tool_calls,
 			'usage'      => $usage,
+			// Not when the transfer ended early (the timeout) or the reply ended incomplete.
+			'complete'   => $complete && false !== $ok,
 		];
 	}
 

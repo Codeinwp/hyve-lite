@@ -102,17 +102,8 @@ class API extends BaseAPI {
 	private $query_rewritten = false;
 
 	/**
-	 * Whether this request retries a streamed turn whose stream failed after
-	 * recording the visitor's message, so the message is not recorded again.
-	 *
-	 * @since 2.1.0
-	 *
-	 * @var bool
-	 */
-	private $retrying = false;
-
-	/**
-	 * The thread record of the streamed turn being retried.
+	 * The thread record of a retried streamed turn whose stream already
+	 * recorded the visitor's message, so the message is not recorded again.
 	 *
 	 * @since 2.1.0
 	 *
@@ -197,6 +188,16 @@ class API extends BaseAPI {
 	 * @var string
 	 */
 	private const STREAM_REPLY_PREFIX = 'hyve_stream_reply_';
+
+	/**
+	 * Transient prefix for the one retry a poll fallback gets when the stream
+	 * that claimed its turn stored no complete reply.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var string
+	 */
+	private const STREAM_RETRY_PREFIX = 'hyve_stream_retry_';
 
 	/**
 	 * Ensures only one instance of the class is loaded.
@@ -3326,7 +3327,6 @@ class API extends BaseAPI {
 	 */
 	public function send_chat( $request ) {
 		$is_admin           = current_user_can( 'manage_options' );
-		$this->retrying     = false;
 		$this->retry_record = null;
 
 		// Only the admin live preview may keep its turns out of Messages.
@@ -3478,7 +3478,8 @@ class API extends BaseAPI {
 		$record_id = $is_test ? null : $this->turn_record( $thread_id, $request_record, $prepared['message'] );
 		$record_id = $record_id ? $record_id : null;
 
-		// The poll delivers only runs this site created, to the thread that sent them.
+		// The poll delivers only runs this site created, to the thread that sent
+		// them. Kept for a day: a site can give runs a longer completion window.
 		set_transient(
 			self::PENDING_RUN_PREFIX . $query_run,
 			[
@@ -3487,7 +3488,7 @@ class API extends BaseAPI {
 				'message'   => $prepared['message'],
 				'is_test'   => $is_test,
 			],
-			HOUR_IN_SECONDS
+			DAY_IN_SECONDS
 		);
 
 		return rest_ensure_response(
@@ -4051,12 +4052,34 @@ class API extends BaseAPI {
 		self::hold_stream_turn( $token, $thread_id );
 
 		if ( null !== self::claim_transient( self::STREAM_TURN_PREFIX . $token ) ) {
+			self::allow_stream_retry( $token, null );
+
 			return true;
 		}
 
 		delete_transient( self::STREAM_REPLY_PREFIX . $token );
 
 		return false;
+	}
+
+	/**
+	 * Let the poll fallback retry a claimed streamed turn once, until its
+	 * stream stores a complete reply.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string          $token     The stream token.
+	 * @param int|string|null $record_id The thread record the stream recorded
+	 *                                   the visitor's message on, or null.
+	 *
+	 * @return void
+	 */
+	public static function allow_stream_retry( $token, $record_id ) {
+		if ( '' === $token ) {
+			return;
+		}
+
+		set_transient( self::STREAM_RETRY_PREFIX . $token, [ 'record_id' => $record_id ? (int) $record_id : null ], HOUR_IN_SECONDS );
 	}
 
 	/**
@@ -4094,14 +4117,21 @@ class API extends BaseAPI {
 	 *
 	 * @since 2.1.0
 	 *
-	 * @param string               $token The stream token.
-	 * @param array<string, mixed> $data  The reply as sent to the widget.
+	 * @param string               $token    The stream token.
+	 * @param array<string, mixed> $data     The reply as sent to the widget.
+	 * @param bool                 $complete False for a cut-off reply, which a
+	 *                                       fallback retries, as it does a failed one.
 	 *
 	 * @return void
 	 */
-	public static function keep_stream_reply( $token, $data ) {
+	public static function keep_stream_reply( $token, $data, $complete = true ) {
 		if ( '' === $token ) {
 			return;
+		}
+
+		// Removed first, so a fallback never sees a complete reply as retryable.
+		if ( $complete && empty( $data['failed'] ) ) {
+			delete_transient( self::STREAM_RETRY_PREFIX . $token );
 		}
 
 		set_transient(
@@ -4115,8 +4145,35 @@ class API extends BaseAPI {
 	}
 
 	/**
-	 * Whether a stream token names a turn its stream claimed and has not
-	 * failed: answered, or being recorded.
+	 * The state of a streamed turn its stream claimed: 'running', 'answered'
+	 * (a complete reply is kept), 'retry' (no complete reply, and the one
+	 * retry is not used), or '' (none of these).
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string $token The stream token.
+	 *
+	 * @return string
+	 */
+	private static function stream_state( $token ) {
+		$reply = get_transient( self::STREAM_REPLY_PREFIX . $token );
+		$data  = is_array( $reply ) && isset( $reply['data'] ) ? $reply['data'] : null;
+
+		if ( is_array( $reply ) && ! is_array( $data ) ) {
+			return 'running';
+		}
+
+		// Covers a failed or cut-off reply, and a stream that died: its hold expired.
+		if ( false !== get_transient( self::STREAM_RETRY_PREFIX . $token ) ) {
+			return 'retry';
+		}
+
+		return is_array( $data ) && empty( $data['failed'] ) ? 'answered' : '';
+	}
+
+	/**
+	 * Whether a stream token names a turn its stream claimed and is
+	 * answering or answered.
 	 *
 	 * @since 2.1.0
 	 *
@@ -4125,9 +4182,7 @@ class API extends BaseAPI {
 	 * @return bool
 	 */
 	private static function stream_answered( $token ) {
-		$reply = get_transient( self::STREAM_REPLY_PREFIX . $token );
-
-		return is_array( $reply ) && empty( $reply['data']['failed'] ) && false === get_transient( self::STREAM_TURN_PREFIX . $token );
+		return in_array( self::stream_state( $token ), [ 'running', 'answered' ], true ) && false === get_transient( self::STREAM_TURN_PREFIX . $token );
 	}
 
 	/**
@@ -4154,8 +4209,8 @@ class API extends BaseAPI {
 
 	/**
 	 * Settle the widget's poll fallback for a stream it gave up on. A turn
-	 * the stream answered is served; one it failed is retried on its record;
-	 * a token whose turn is used or unknown starts no run.
+	 * the stream answers is served; one it left without a complete reply is
+	 * retried once; a token whose turn is used or unknown starts no run.
 	 *
 	 * @since 2.1.0
 	 *
@@ -4173,26 +4228,23 @@ class API extends BaseAPI {
 			return null;
 		}
 
-		$reply   = get_transient( self::STREAM_REPLY_PREFIX . $token );
+		$state   = self::stream_state( $token );
 		$refused = [ 'error' => __( 'No messages found.', 'hyve-lite' ) ];
 
-		if ( ! is_array( $reply ) ) {
-			return $refused;
-		}
-
-		$data = isset( $reply['data'] ) && is_array( $reply['data'] ) ? $reply['data'] : [];
-
-		if ( empty( $data['failed'] ) ) {
+		if ( 'running' === $state || 'answered' === $state ) {
 			return $this->served_stream_turn( $token, $request );
 		}
 
 		// Retried once: a later fallback with this token is refused.
-		if ( null === self::claim_transient( self::STREAM_REPLY_PREFIX . $token ) ) {
+		$retry = 'retry' === $state ? self::claim_transient( self::STREAM_RETRY_PREFIX . $token ) : null;
+
+		if ( ! is_array( $retry ) ) {
 			return $refused;
 		}
 
-		$this->retrying     = true;
-		$this->retry_record = ! empty( $data['record_id'] ) ? (int) $data['record_id'] : null;
+		delete_transient( self::STREAM_REPLY_PREFIX . $token );
+
+		$this->retry_record = ! empty( $retry['record_id'] ) ? (int) $retry['record_id'] : null;
 
 		return null;
 	}
@@ -4208,23 +4260,24 @@ class API extends BaseAPI {
 	 * @return array<string, mixed>|null
 	 */
 	private static function stream_reply( $run_id ) {
-		$reply = '' !== $run_id ? get_transient( self::STREAM_REPLY_PREFIX . $run_id ) : false;
+		$state = '' !== $run_id ? self::stream_state( $run_id ) : '';
 
-		if ( ! is_array( $reply ) ) {
-			return null;
-		}
-
-		if ( ! isset( $reply['data'] ) || ! is_array( $reply['data'] ) ) {
+		if ( 'running' === $state ) {
 			return [ 'status' => 'in_progress' ];
 		}
 
-		// The stream failed while this fallback waited: the marker stays, so
+		// The stream ended without a complete reply while this fallback waited:
 		// the widget's next fallback with the token gets the one retry.
-		if ( ! empty( $reply['data']['failed'] ) ) {
+		if ( 'retry' === $state ) {
 			return [
 				'error' => __( 'No messages found.', 'hyve-lite' ),
 				'code'  => 'stream_failed',
 			];
+		}
+
+		if ( 'answered' !== $state ) {
+			// A failed reply whose retry is used; null for a run that is not a stream's.
+			return '' !== $run_id && false !== get_transient( self::STREAM_REPLY_PREFIX . $run_id ) ? [ 'error' => __( 'No messages found.', 'hyve-lite' ) ] : null;
 		}
 
 		$reply = self::claim_transient( self::STREAM_REPLY_PREFIX . $run_id );
@@ -4431,7 +4484,7 @@ class API extends BaseAPI {
 
 	/**
 	 * Record the visitor's message and return its thread record. A retried
-	 * streamed turn already recorded it, so its record is reused instead.
+	 * streamed turn whose stream recorded it reuses that record instead.
 	 *
 	 * @since 2.1.0
 	 *
@@ -4442,7 +4495,7 @@ class API extends BaseAPI {
 	 * @return mixed The thread record.
 	 */
 	private function turn_record( $thread_id, $record_id, $message ) {
-		if ( $this->retrying ) {
+		if ( null !== $this->retry_record ) {
 			return $this->retry_record;
 		}
 

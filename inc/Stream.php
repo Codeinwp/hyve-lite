@@ -300,6 +300,9 @@ class Stream {
 				exit;
 			}
 
+			// Renewed again for the tool round or the recording that follows.
+			API::hold_stream_turn( $turn, $thread_id );
+
 			// Sum usage across tool round-trips so the recorded trace reflects
 			// the whole turn, not only the closing response.
 			$run_usage = API::normalize_usage( isset( $result['usage'] ) ? $result['usage'] : null );
@@ -395,6 +398,9 @@ class Stream {
 		// from the admin live preview are never recorded.
 		if ( ! $is_test ) {
 			$record_id = apply_filters( 'hyve_chat_request', $thread_id, $record_id, $message );
+
+			// A retry after this request dies reuses the record instead.
+			API::allow_stream_retry( $turn, $record_id );
 		}
 
 		$data = [
@@ -456,7 +462,9 @@ class Stream {
 			do_action( 'hyve_chat_response', $result['id'], $thread_id, $message, $record_id, $payload, $final );
 		}
 
-		API::keep_stream_reply( $turn, $data );
+		// A cut-off reply is still shown to a widget that waited, but a poll
+		// fallback retries the turn instead of being served it.
+		API::keep_stream_reply( $turn, $data, ! empty( $result['complete'] ) );
 
 		$this->send_event( 'done', $data );
 
@@ -559,6 +567,9 @@ class Stream {
 
 		if ( ! $is_test ) {
 			$record_id = apply_filters( 'hyve_chat_request', $thread, $record_id, $message );
+
+			// A retry after this request dies reuses the record instead.
+			API::allow_stream_retry( $token, $record_id );
 		}
 
 		$data = [
@@ -627,6 +638,7 @@ class Stream {
 	private function record_failed_stream( $token, $thread_id, $record_id, $message, $is_test, $code, $detail ) {
 		$recorded = API::instance()->record_chat_failure( $thread_id, $record_id, $message, $is_test, $code, $detail );
 
+		API::allow_stream_retry( $token, $recorded );
 		API::keep_stream_reply(
 			$token,
 			[

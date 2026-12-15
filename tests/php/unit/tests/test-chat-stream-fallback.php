@@ -211,6 +211,8 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 		$this->assertTrue( API::claim_stream_turn( $token, 'conv_visitor' ) );
 		API::keep_stream_reply( $token, $this->stream_reply() );
 
+		$this->assertFalse( get_transient( 'hyve_stream_retry_' . $token ) );
+
 		$requests  = did_filter( 'hyve_chat_request' );
 		$responses = did_action( 'hyve_chat_response' );
 
@@ -267,6 +269,7 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 		$this->assertTrue( API::claim_stream_turn( $token, 'conv_visitor' ) );
 		$this->assertSame( $token, $this->fall_back( $token )['query_run'] );
 
+		API::allow_stream_retry( $token, $record_id );
 		API::keep_stream_reply(
 			$token,
 			[
@@ -477,6 +480,148 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 
 		$this->assertArrayHasKey( 'error', $this->fall_back( $token ) );
 		$this->assertSame( [], $this->requests );
+	}
+
+	/**
+	 * A stream that died after it took the turn (its hold expired) leaves
+	 * the waiting fallback one retry, which records the visitor's message.
+	 */
+	public function test_waiting_fallback_for_a_stream_that_died_retries_once() {
+		$token = $this->start_stream();
+
+		$this->assertIsArray( $this->claim_job( $token ) );
+		$this->assertSame( $token, $this->fall_back( $token )['query_run'] );
+		$this->assertSame( [ 'status' => 'in_progress' ], $this->poll( $token ) );
+
+		delete_transient( 'hyve_stream_reply_' . $token );
+
+		$this->assertSame( 'stream_failed', $this->poll( $token )['code'] );
+
+		$sent = $this->fall_back( $token );
+
+		$this->assertSame( 'resp_run1', $sent['query_run'] );
+		$this->assertNotEmpty( $sent['record_id'] );
+		$this->assertSame( 1, (int) Threads::get_thread_count() );
+		$this->assertCount( 1, get_post_meta( (int) $sent['record_id'], '_hyve_thread_data', true ) );
+
+		$this->requests = [];
+
+		$this->assertArrayHasKey( 'error', $this->fall_back( $token ) );
+		$this->assertSame( [], $this->requests );
+	}
+
+	/**
+	 * A fallback that arrives after a stream died having recorded the
+	 * visitor's message retries on that record, without recording it again.
+	 */
+	public function test_fallback_after_a_stream_died_reuses_its_record() {
+		$token     = $this->start_stream();
+		$record_id = Threads::create_thread(
+			'How long do refunds take?',
+			[
+				'thread_id' => 'conv_visitor',
+				'sender'    => 'user',
+				'message'   => 'How long do refunds take?',
+			]
+		);
+
+		$this->assertIsArray( $this->claim_job( $token ) );
+		API::allow_stream_retry( $token, $record_id );
+		delete_transient( 'hyve_stream_reply_' . $token );
+
+		$requests = did_filter( 'hyve_chat_request' );
+		$sent     = $this->fall_back( $token );
+
+		$this->assertSame( 'resp_run1', $sent['query_run'] );
+		$this->assertSame( $record_id, (int) $sent['record_id'] );
+		$this->assertSame( $requests, did_filter( 'hyve_chat_request' ) );
+		$this->assertCount( 1, get_post_meta( $record_id, '_hyve_thread_data', true ) );
+	}
+
+	/**
+	 * A reply the provider cut off is not served to a fallback as an answer:
+	 * the fallback retries the turn once, on the stream's record.
+	 */
+	public function test_cut_off_stream_reply_is_retried_not_served() {
+		$token     = $this->start_stream();
+		$record_id = Threads::create_thread(
+			'How long do refunds take?',
+			[
+				'thread_id' => 'conv_visitor',
+				'sender'    => 'user',
+				'message'   => 'How long do refunds take?',
+			]
+		);
+
+		$this->assertIsArray( $this->claim_job( $token ) );
+		$this->assertSame( $token, $this->fall_back( $token )['query_run'] );
+
+		API::allow_stream_retry( $token, $record_id );
+		API::keep_stream_reply( $token, array_merge( $this->stream_reply(), [ 'record_id' => $record_id ] ), false );
+
+		$this->assertSame( 'stream_failed', $this->poll( $token )['code'] );
+
+		$sent = $this->fall_back( $token );
+
+		$this->assertSame( 'resp_run1', $sent['query_run'] );
+		$this->assertSame( $record_id, (int) $sent['record_id'] );
+		$this->assertCount( 1, get_post_meta( $record_id, '_hyve_thread_data', true ) );
+
+		$this->requests = [];
+
+		$this->assertArrayHasKey( 'error', $this->fall_back( $token ) );
+		$this->assertSame( [], $this->requests );
+	}
+
+	/**
+	 * A streamed reply is complete only when OpenAI sent `response.completed`.
+	 */
+	public function test_stream_response_reports_a_cut_off_reply() {
+		$delta = 'data: ' . wp_json_encode(
+			[
+				'type'  => 'response.output_text.delta',
+				'delta' => '{"response":"Refunds',
+			]
+		) . "\n\n";
+		$done  = 'data: ' . wp_json_encode(
+			[
+				'type'     => 'response.completed',
+				'response' => [ 'id' => 'resp_1' ],
+			]
+		) . "\n\n";
+
+		$this->assertFalse( $this->stream_from( $delta )['complete'] );
+		$this->assertTrue( $this->stream_from( $delta . $done )['complete'] );
+	}
+
+	/**
+	 * Run OpenAI::stream_response() against a recorded SSE body.
+	 *
+	 * @param string $body The SSE body.
+	 *
+	 * @return array<string, mixed>
+	 */
+	private function stream_from( $body ) {
+		// The client requests `<base>responses`, here a temporary file.
+		$base_url = trailingslashit( get_temp_dir() ) . 'hyve-sse-' . wp_generate_password( 8, false ) . '-';
+
+		file_put_contents( $base_url . 'responses', $body ); // phpcs:ignore WordPressVIPMinimum.Functions.RestrictedFunctions.file_ops_file_put_contents, WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents
+
+		$base = new ReflectionProperty( OpenAI::class, 'base_url' );
+		$base->setAccessible( true );
+		$original = $base->getValue();
+		$base->setValue( null, 'file://' . $base_url );
+
+		try {
+			$result = OpenAI::instance()->stream_response( [], 'conv_visitor', '__return_null' );
+		} finally {
+			$base->setValue( null, $original );
+			wp_delete_file( $base_url . 'responses' );
+		}
+
+		$this->assertIsArray( $result );
+
+		return $result;
 	}
 
 	/**

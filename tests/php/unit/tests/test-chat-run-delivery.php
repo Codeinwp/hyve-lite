@@ -430,6 +430,17 @@ class Test_Chat_Run_Delivery extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A run can stay queued past an hour (a site can ask OpenAI for a longer
+	 * completion window), so its marker outlasts that and a late poll still
+	 * gets the reply.
+	 */
+	public function test_run_marker_outlasts_a_long_queue() {
+		$sent = $this->send();
+
+		$this->assertGreaterThan( time() + 12 * HOUR_IN_SECONDS, (int) get_option( '_transient_timeout_hyve_run_' . $sent['query_run'] ) );
+	}
+
+	/**
 	 * Two polls that both see the run completed deliver it once: the one that
 	 * loses the claim returns an error and has no side effects.
 	 */
