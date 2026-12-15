@@ -2677,8 +2677,12 @@ class DB_Table {
 			return;
 		}
 
-		// Flagged first: a request stopped after the acknowledgement keeps the duty.
-		$this->requeue_restored( $pending );
+		// Flagged first: a request stopped after the acknowledgement keeps the
+		// duty, and a flag that couldn't be written keeps the ids queued.
+		if ( ! $this->requeue_restored( $pending ) ) {
+			wp_schedule_single_event( time() + 300, self::CONNECT_DELETE_HOOK );
+			return;
+		}
 
 		// Acknowledge only what was sent: ids queued meanwhile stay queued.
 		wp_cache_delete( self::CONNECT_DELETE_OPTION, 'options' );
@@ -2731,9 +2735,11 @@ class DB_Table {
 	 *
 	 * @param array<int> $post_ids Source post IDs just deleted remotely.
 	 *
-	 * @return void
+	 * @return bool Whether every such source is flagged.
 	 */
 	private function requeue_restored( array $post_ids ) {
+		$flagged = true;
+
 		foreach ( $post_ids as $post_id ) {
 			wp_cache_delete( $post_id, 'post_meta' );
 
@@ -2741,8 +2747,13 @@ class DB_Table {
 				$this->connect_forget_sync( $post_id );
 				update_post_meta( $post_id, '_hyve_needs_update', 1 );
 				wp_schedule_single_event( time(), 'hyve_update_posts' );
+
+				wp_cache_delete( $post_id, 'post_meta' );
+				$flagged = $flagged && '' !== (string) get_post_meta( $post_id, '_hyve_needs_update', true );
 			}
 		}
+
+		return $flagged;
 	}
 
 	/**
@@ -3669,13 +3680,17 @@ class DB_Table {
 	 * @return void
 	 */
 	public function restore_source( $post_id ) {
-		if ( ! delete_post_meta( $post_id, '_hyve_withdrawn' ) ) {
+		wp_cache_delete( $post_id, 'post_meta' );
+
+		if ( '' === (string) get_post_meta( $post_id, '_hyve_withdrawn', true ) ) {
 			return;
 		}
 
+		// The marker goes last, so a stopped request leaves the restore owed.
 		update_post_meta( $post_id, '_hyve_added', 1 );
 		update_post_meta( $post_id, '_hyve_needs_update', 1 );
 		wp_schedule_single_event( time(), 'hyve_update_posts' );
+		delete_post_meta( $post_id, '_hyve_withdrawn' );
 	}
 
 	/**

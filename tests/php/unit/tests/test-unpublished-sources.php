@@ -979,6 +979,54 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A restore stopped once the withdrawal marker is gone has already
+	 * flagged the source for re-indexing.
+	 */
+	public function test_restore_flags_the_source_before_dropping_the_marker() {
+		$post_id = self::factory()->post->create();
+		update_post_meta( $post_id, '_hyve_withdrawn', 1 );
+		$stop = function ( $meta_ids, $object_id, $meta_key ) {
+			if ( '_hyve_withdrawn' === $meta_key ) {
+				throw new RuntimeException( 'request stopped' );
+			}
+		};
+		add_action( 'deleted_post_meta', $stop, 10, 3 );
+
+		try {
+			DB_Table::instance()->restore_source( $post_id );
+		} catch ( RuntimeException $e ) {
+			$this->assertSame( 'request stopped', $e->getMessage() );
+		}
+		remove_action( 'deleted_post_meta', $stop, 10 );
+
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_added', true ) );
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_needs_update', true ) );
+	}
+
+	/**
+	 * Connect: the delete retry keeps its ids queued when a restored
+	 * source's re-index flag can't be written.
+	 */
+	public function test_connect_delete_retry_keeps_ids_when_the_requeue_fails() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		$post_id = self::factory()->post->create();
+		update_post_meta( $post_id, '_hyve_added', 1 );
+		update_option( DB_Table::CONNECT_DELETE_OPTION, [ $post_id ] );
+		$fail = function ( $check, $object_id, $meta_key ) {
+			return '_hyve_needs_update' === $meta_key ? false : $check;
+		};
+		add_filter( 'update_post_metadata', $fail, 10, 3 );
+		add_filter( 'add_post_metadata', $fail, 10, 3 );
+
+		DB_Table::instance()->connect_run_deletes();
+		remove_filter( 'update_post_metadata', $fail, 10 );
+		remove_filter( 'add_post_metadata', $fail, 10 );
+
+		$this->assertSame( [ $post_id ], get_option( DB_Table::CONNECT_DELETE_OPTION ) );
+		$this->assertNotFalse( wp_next_scheduled( DB_Table::CONNECT_DELETE_HOOK ) );
+	}
+
+	/**
 	 * Connect: a delete already in flight when the post was restored makes
 	 * the restored source upload again.
 	 */
