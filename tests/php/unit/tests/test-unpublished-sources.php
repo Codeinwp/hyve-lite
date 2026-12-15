@@ -1094,22 +1094,20 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Connect: the delete retry skips a source that came back since it was
-	 * queued, so its new hosted copy stays.
+	 * Connect: the delete retry still sends a queued delete whose source is
+	 * marked indexed, as a permanent delete queues before core drops the mark.
 	 */
-	public function test_connect_delete_retry_skips_a_source_that_came_back() {
+	public function test_connect_delete_retry_sends_a_source_still_marked_indexed() {
 		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
-		$back = self::factory()->post->create();
-		update_post_meta( $back, '_hyve_added', 1 );
-		update_post_meta( $back, '_hyve_connect_synced_hash', 'NEW' );
-		update_option( DB_Table::CONNECT_DELETE_OPTION, [ $back, 404 ] );
+		$post_id = self::factory()->post->create();
+		update_post_meta( $post_id, '_hyve_added', 1 );
+		update_option( DB_Table::CONNECT_DELETE_OPTION, [ $post_id, 404 ] );
 
 		DB_Table::instance()->connect_run_deletes();
 
 		$deletes = $this->kb_requests( 'delete' );
 		$this->assertCount( 1, $deletes );
-		$this->assertSame( [ 404 ], array_map( 'intval', $deletes[0]['ids'] ) );
-		$this->assertSame( 'NEW', get_post_meta( $back, '_hyve_connect_synced_hash', true ) );
+		$this->assertSame( [ $post_id, 404 ], array_map( 'intval', $deletes[0]['ids'] ) );
 		$this->assertFalse( get_option( DB_Table::CONNECT_DELETE_OPTION ) );
 	}
 

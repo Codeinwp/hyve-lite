@@ -2678,32 +2678,19 @@ class DB_Table {
 			return;
 		}
 
-		// A source back in the knowledge base keeps its hosted copy: its
-		// upload replaces the old one. One that comes back meanwhile is
-		// requeued below.
-		$send = array_values(
-			array_filter(
-				$pending,
-				function ( $post_id ) {
-					wp_cache_delete( $post_id, 'post_meta' );
+		// Sent even for a source marked indexed again: a permanent delete
+		// queues while the mark still exists. A restored source loses its
+		// new copy here and is requeued below.
+		$result = Hyve_Connect::instance()->kb_delete( $pending );
 
-					return '' === (string) get_post_meta( $post_id, '_hyve_added', true );
-				}
-			)
-		);
-
-		if ( ! empty( $send ) ) {
-			$result = Hyve_Connect::instance()->kb_delete( $send );
-
-			if ( is_wp_error( $result ) ) {
-				wp_schedule_single_event( time() + 300, self::CONNECT_DELETE_HOOK );
-				return;
-			}
+		if ( is_wp_error( $result ) ) {
+			wp_schedule_single_event( time() + 300, self::CONNECT_DELETE_HOOK );
+			return;
 		}
 
 		// Flagged first: a request stopped after the acknowledgement keeps the
 		// duty, and a flag that couldn't be written keeps the ids queued.
-		if ( ! $this->requeue_restored( $send ) ) {
+		if ( ! $this->requeue_restored( $pending ) ) {
 			wp_schedule_single_event( time() + 300, self::CONNECT_DELETE_HOOK );
 			return;
 		}
