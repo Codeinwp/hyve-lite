@@ -280,6 +280,59 @@ class Test_Threads extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A new thread stores a neutral title, so core readers of the raw title
+	 * don't get the visitor's message.
+	 */
+	public function test_new_thread_stores_neutral_title() {
+		$record_id = Threads::create_thread(
+			self::VISITOR_MESSAGE,
+			[
+				'thread_id' => 'conv_title',
+				'sender'    => 'user',
+				'message'   => self::VISITOR_MESSAGE,
+			]
+		);
+
+		$this->assertSame( 'Chat thread', get_post( $record_id )->post_title );
+
+		wp_set_current_user( 0 );
+
+		$block = render_block(
+			[
+				'blockName'    => 'core/navigation',
+				'attrs'        => [ 'ref' => $record_id ],
+				'innerBlocks'  => [],
+				'innerHTML'    => '',
+				'innerContent' => [],
+			]
+		);
+
+		$this->assertStringContainsString( 'Chat thread', $block );
+		$this->assertStringNotContainsString( 'Sam Dummy', $block );
+
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+
+		$this->assertSame( self::VISITOR_MESSAGE, get_the_title( $record_id ) );
+	}
+
+	/**
+	 * A thread stored with the message as its title still shows it to readers.
+	 */
+	public function test_stored_message_title_still_shown_to_readers() {
+		$record_id = self::factory()->post->create(
+			[
+				'post_type'   => 'hyve_threads',
+				'post_title'  => self::VISITOR_MESSAGE,
+				'post_status' => 'publish',
+			]
+		);
+
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+
+		$this->assertSame( self::VISITOR_MESSAGE, get_the_title( $record_id ) );
+	}
+
+	/**
 	 * Comments on an ordinary post are unaffected.
 	 */
 	public function test_comments_on_regular_post_still_work() {

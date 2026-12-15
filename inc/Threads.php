@@ -83,8 +83,8 @@ class Threads {
 	}
 
 	/**
-	 * Hide a thread's title, the visitor's first message, from users who can't
-	 * read threads. Core prints it in comment widgets, feeds and admin screens.
+	 * Show a thread's title, the visitor's first message, only to users who can
+	 * read threads. New threads keep it in meta; older ones in the stored title.
 	 *
 	 * @param string $title   Post title.
 	 * @param int    $post_id Post ID.
@@ -92,11 +92,17 @@ class Threads {
 	 * @return string
 	 */
 	public function hide_title( $title, $post_id = 0 ) {
-		if ( $post_id && 'hyve_threads' === get_post_type( $post_id ) && ! current_user_can( 'read_post', $post_id ) ) {
+		if ( ! $post_id || 'hyve_threads' !== get_post_type( $post_id ) ) {
+			return $title;
+		}
+
+		if ( ! current_user_can( 'read_post', $post_id ) ) {
 			return __( 'Chat thread', 'hyve-lite' );
 		}
 
-		return $title;
+		$message = get_post_meta( $post_id, '_hyve_thread_title', true );
+
+		return is_string( $message ) && '' !== $message ? esc_html( $message ) : $title;
 	}
 
 	/**
@@ -324,7 +330,9 @@ class Threads {
 	public static function create_thread( $title, $data ) {
 		$post_id = wp_insert_post(
 			[
-				'post_title'     => $title,
+				// Core reads the stored title in places no filter reaches, so the
+				// message is kept in meta and shown through hide_title().
+				'post_title'     => 'Chat thread',
 				'post_content'   => '',
 				'post_status'    => 'publish',
 				'post_type'      => 'hyve_threads',
@@ -340,6 +348,7 @@ class Threads {
 		update_post_meta( $post_id, '_hyve_thread_data', $thread_data );
 		update_post_meta( $post_id, '_hyve_thread_count', 1 );
 		update_post_meta( $post_id, '_hyve_thread_id', $data['thread_id'] );
+		update_post_meta( $post_id, '_hyve_thread_title', wp_slash( wp_strip_all_tags( $title ) ) );
 
 		self::flush_stats_cache();
 

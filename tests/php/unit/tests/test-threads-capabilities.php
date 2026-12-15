@@ -86,7 +86,8 @@ class Test_Threads_Capabilities extends WP_XMLRPC_UnitTestCase {
 		$post = get_post( $this->record_id );
 
 		$this->assertInstanceOf( WP_Post::class, $post );
-		$this->assertSame( 'Hi, I am Sam Dummy', $post->post_title );
+		$this->assertSame( 'Chat thread', $post->post_title );
+		$this->assertSame( 'Hi, I am Sam Dummy', get_post_meta( $this->record_id, '_hyve_thread_title', true ) );
 		$this->assertSame( $author, $post->post_author );
 	}
 
