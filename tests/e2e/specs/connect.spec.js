@@ -124,6 +124,67 @@ test.describe( 'Hyve Connect', () => {
 		).toHaveCount( 0 );
 	} );
 
+	test( 'disconnect during an outage: a notice stays while the hosted copy remains', async ( {
+		page,
+		admin,
+	} ) => {
+		await admin.visitAdminPage(
+			`${ HYVE_ADMIN }&nav=settings&sub=hyve-connect`
+		);
+
+		// Connected, without the hosted platform.
+		await page.evaluate( () => {
+			const store = window.wp.data.dispatch( 'hyve' );
+			store.setAiMode( 'hyve_connect' );
+			store.setConnect( { service: 'ok' } );
+			store.setConnectSync( null );
+		} );
+
+		// Answer as a Clear does when the hosted copy can't be deleted yet;
+		// faked, so the site's stored mode is left untouched.
+		const warning = 'The hosted copy is still on Hyve Connect.';
+		await page.route(
+			( url ) =>
+				/hyve(?:\/|%2F)v1(?:\/|%2F)connect(?:$|[?&#])/i.test(
+					url.href
+				),
+			( route ) =>
+				'POST' === route.request().method()
+					? route.fulfill( {
+							json: {
+								success: true,
+								warning,
+								wipePending: true,
+							},
+					  } )
+					: route.continue()
+		);
+
+		await page.getByRole( 'button', { name: 'Disconnect' } ).click();
+		const dialog = page.getByRole( 'dialog' );
+		await dialog.getByText( 'Clear my knowledge base' ).click();
+		await dialog.getByRole( 'button', { name: 'Disconnect' } ).click();
+
+		await expect(
+			page.getByText( 'Not connected', { exact: true } )
+		).toBeVisible();
+		await expect(
+			page.getByText( "Your hosted knowledge base isn't deleted yet." )
+		).toBeVisible();
+		// A notice on the screen, not a snackbar that disappears.
+		await expect( page.getByText( warning ) ).toHaveCount( 0 );
+
+		// It stays after visiting another settings panel and coming back.
+		const nav = page.getByRole( 'navigation', {
+			name: 'Settings sections',
+		} );
+		await nav.getByRole( 'button', { name: 'Behavior' } ).click();
+		await nav.getByRole( 'button', { name: 'Hyve Connect' } ).click();
+		await expect(
+			page.getByText( "Your hosted knowledge base isn't deleted yet." )
+		).toBeVisible();
+	} );
+
 	test( 'provider settings lock while Connect handles AI', async ( {
 		page,
 		admin,

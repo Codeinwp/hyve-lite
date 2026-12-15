@@ -82,6 +82,13 @@ class API extends BaseAPI {
 	private $retrieval_stats = null;
 
 	/**
+	 * The Connect lease a running disconnect holds (renewed by a long import).
+	 *
+	 * @var string
+	 */
+	private $connect_lease = '';
+
+	/**
 	 * Debug information collected while preparing the current chat turn (the
 	 * retrieval query, threshold and matched chunks), attached to the recorded
 	 * bot message so the history shows what led to the reply.
@@ -846,42 +853,94 @@ class API extends BaseAPI {
 			}
 		}
 
-		if ( ! Encryption::has_key_changed() && ! Encryption::ensure_key_check() ) {
-			return $this->settings_response( [ 'error' => __( 'Unable to prepare encryption for connection credentials.', 'hyve-lite' ) ] );
-		}
+		// A save with Connect on holds the Connect lease until it is stored, so
+		// a disconnect can't land between its checks and its write.
+		$lease = null;
 
-		if ( ! Main::save_settings( $settings ) ) {
-			return $this->settings_response( [ 'error' => __( 'Unable to encrypt connection credentials.', 'hyve-lite' ) ] );
-		}
+		if ( Hyve_Connect::MODE_CONNECT === $mode ) {
+			$lease = DB_Table::connect_lease();
 
-		Encryption::maybe_reset_key_check();
-
-		// Switching into Connect: push any existing self-hosted content up to the
-		// platform so the site does not start with an empty hosted KB. Runs on a
-		// cron batch; fresh/empty sites are a no-op.
-		if ( Hyve_Connect::MODE_CONNECT === $mode && Hyve_Connect::MODE_CONNECT !== $prev_mode ) {
-			Hyve_Connect::flush_stats();
-			$this->table->connect_start_sync();
-		}
-
-		// Reconcile the dashboard service-error notice with the key that was just
-		// saved — only now that the save has actually landed (no earlier exit can
-		// leave a notice for an unsaved key). Clear any stale notice first, then
-		// re-record one for the new key when its error is actionable (a no-op for
-		// transient codes such as rate limits). See Codeinwp/hyve#149.
-		if ( $key_validated ) {
-			delete_option( OpenAI::ERROR_OPTION_KEY );
-
-			if ( null !== $api_key_error ) {
-				OpenAI::instance()->save_service_error( $api_key_error );
+			if ( false === $lease ) {
+				return $this->settings_response( [ 'error' => __( 'Another change to Hyve Connect is being saved. Try again in a moment.', 'hyve-lite' ) ] );
 			}
 		}
 
-		if ( ! empty( $api_warning ) ) {
-			return $this->settings_response( [ 'warning' => $api_warning ] );
-		}
+		try {
+			// A Clear landed after this request read the settings: saving them
+			// would turn Connect back on.
+			if ( Hyve_Connect::MODE_CONNECT === $prev_mode ) {
+				wp_cache_delete( 'hyve_settings', 'options' );
+				wp_cache_delete( 'alloptions', 'options' );
+				$stored = get_option( 'hyve_settings', [] );
+				// An unstored mode comes from the defaults, as in get_settings().
+				$stored = wp_parse_args( is_array( $stored ) ? $stored : [], Main::get_default_settings() );
 
-		return $this->settings_response( [ 'success' => __( 'Settings updated.', 'hyve-lite' ) ] );
+				if ( Hyve_Connect::MODE_CONNECT !== $stored['ai_mode'] ) {
+					return $this->settings_response( [ 'error' => __( 'Hyve Connect was turned off while you were saving. Reload the page and try again.', 'hyve-lite' ) ] );
+				}
+			}
+
+			// A hosted copy an earlier disconnect could not delete goes first, or
+			// chat would serve content removed while self-hosted.
+			$hosted_wiped = false;
+
+			if ( Hyve_Connect::MODE_CONNECT === $mode && $this->table->connect_wipe_pending() ) {
+				$wiped = $this->table->connect_wipe_held();
+
+				if ( is_wp_error( $wiped ) ) {
+					return $this->settings_response(
+						[
+							'error' => $this->connect_is_unreachable( $wiped )
+								? __( "Your previous hosted knowledge base still has to be deleted, and Hyve Connect can't be reached to do it. Try again in a few minutes.", 'hyve-lite' )
+								: Hyve_Connect::user_message( $wiped ),
+						]
+					);
+				}
+
+				$hosted_wiped = true;
+			}
+
+			if ( ! Encryption::has_key_changed() && ! Encryption::ensure_key_check() ) {
+				return $this->settings_response( [ 'error' => __( 'Unable to prepare encryption for connection credentials.', 'hyve-lite' ) ] );
+			}
+
+			if ( ! Main::save_settings( $settings ) ) {
+				return $this->settings_response( [ 'error' => __( 'Unable to encrypt connection credentials.', 'hyve-lite' ) ] );
+			}
+
+			Encryption::maybe_reset_key_check();
+
+			// Switching into Connect: push any existing self-hosted content up to the
+			// platform so the site does not start with an empty hosted KB. Runs on a
+			// cron batch; fresh/empty sites are a no-op.
+			if ( Hyve_Connect::MODE_CONNECT === $mode && ( Hyve_Connect::MODE_CONNECT !== $prev_mode || $hosted_wiped ) ) {
+				Hyve_Connect::flush_stats();
+				$this->table->connect_start_sync();
+			}
+
+			// Reconcile the dashboard service-error notice with the key that was just
+			// saved — only now that the save has actually landed (no earlier exit can
+			// leave a notice for an unsaved key). Clear any stale notice first, then
+			// re-record one for the new key when its error is actionable (a no-op for
+			// transient codes such as rate limits). See Codeinwp/hyve#149.
+			if ( $key_validated ) {
+				delete_option( OpenAI::ERROR_OPTION_KEY );
+
+				if ( null !== $api_key_error ) {
+					OpenAI::instance()->save_service_error( $api_key_error );
+				}
+			}
+
+			if ( ! empty( $api_warning ) ) {
+				return $this->settings_response( [ 'warning' => $api_warning ] );
+			}
+
+			return $this->settings_response( [ 'success' => __( 'Settings updated.', 'hyve-lite' ) ] );
+		} finally {
+			if ( is_string( $lease ) ) {
+				Lease::release( DB_Table::CONNECT_WIPE_LOCK, $lease );
+			}
+		}
 	}
 
 	/**
@@ -1438,6 +1497,7 @@ class API extends BaseAPI {
 		$this->table->delete_by_post_id( $id );
 
 		delete_post_meta( $id, '_hyve_added' );
+		delete_post_meta( $id, '_hyve_withdrawn' );
 		delete_post_meta( $id, '_hyve_needs_update' );
 		delete_post_meta( $id, '_hyve_connect_update_attempts' );
 		delete_post_meta( $id, '_hyve_moderation_failed' );
@@ -1564,6 +1624,30 @@ class API extends BaseAPI {
 	 * @throws \Exception If Qdrant API fails.
 	 */
 	public function qdrant_deactivate( $request = null ) {
+		// It rewrites the settings: hold the Connect lease so it can't undo a
+		// disconnect that lands meanwhile.
+		$lease = DB_Table::connect_lease();
+
+		if ( false === $lease ) {
+			return rest_ensure_response( [ 'error' => __( 'Another change to Hyve Connect is being saved. Try again in a moment.', 'hyve-lite' ) ] );
+		}
+
+		try {
+			return $this->qdrant_deactivate_held( $request );
+		} finally {
+			Lease::release( DB_Table::CONNECT_WIPE_LOCK, $lease );
+		}
+	}
+
+	/**
+	 * Run qdrant_deactivate() under the Connect lease.
+	 *
+	 * @param \WP_REST_Request<array{force?: bool}>|null $request Optional local-only disconnect.
+	 *
+	 * @return \WP_REST_Response
+	 * @throws \Exception If Qdrant API fails.
+	 */
+	private function qdrant_deactivate_held( $request ) {
 		try {
 			$force       = null !== $request && true === $request->get_param( 'force' );
 			$deactivated = $force ? true : Qdrant_API::instance()->disconnect();
@@ -1624,7 +1708,10 @@ class API extends BaseAPI {
 	 *
 	 * `import`: pull the hosted content back into local rows (no re-embed, the
 	 * model matches), then remove the hosted copy. `clear`: delete everything
-	 * locally and on the platform. Both flip the mode back to self-hosted.
+	 * locally and on the platform. Both leave Connect on success. While the
+	 * platform is unreachable, `clear` still leaves and retries the hosted
+	 * delete in the background, and `import` is refused. Any other platform
+	 * error refuses both, and the site stays connected.
 	 *
 	 * @param \WP_REST_Request<array<string, mixed>> $request Request object.
 	 *
@@ -1639,40 +1726,83 @@ class API extends BaseAPI {
 			return rest_ensure_response( [ 'error' => $blocked ] );
 		}
 
+		// Held throughout, so a settings save can't turn Connect back on midway.
+		$lease = DB_Table::connect_lease();
+
+		if ( false === $lease ) {
+			return rest_ensure_response( [ 'error' => __( 'Another change to Hyve Connect is being saved. Try again in a moment.', 'hyve-lite' ) ] );
+		}
+
+		$this->connect_lease = $lease;
+
+		try {
+			return $this->connect_disconnect_held( $mode );
+		} finally {
+			Lease::release( DB_Table::CONNECT_WIPE_LOCK, $this->connect_lease );
+			$this->connect_lease = '';
+		}
+	}
+
+	/**
+	 * Run connect_disconnect() under the Connect lease.
+	 *
+	 * @param string $mode 'import' or 'clear'.
+	 *
+	 * @return \WP_REST_Response
+	 */
+	private function connect_disconnect_held( $mode ) {
+
+		// Paused while the hosted copy is read and deleted; a refused disconnect resumes it.
+		$sync_at = wp_next_scheduled( DB_Table::CONNECT_SYNC_HOOK );
 		wp_clear_scheduled_hook( DB_Table::CONNECT_SYNC_HOOK );
 
-		wp_clear_scheduled_hook( DB_Table::CONNECT_DELETE_HOOK );
-		delete_option( DB_Table::CONNECT_DELETE_OPTION );
+		$refuse = static function ( $message ) use ( $sync_at ) {
+			if ( false !== $sync_at ) {
+				wp_schedule_single_event( $sync_at, DB_Table::CONNECT_SYNC_HOOK );
+			}
 
-		// Best-effort so an unreachable service cannot trap the site.
-		$warning     = '';
-		$keep_hosted = false;
+			return rest_ensure_response( [ 'error' => $message ] );
+		};
 
+		// Import needs the platform; without it the site stays connected.
 		if ( 'import' === $mode ) {
 			$imported = $this->connect_import();
 
 			if ( is_wp_error( $imported ) ) {
-				if ( ! $this->connect_is_unreachable( $imported ) ) {
-					return rest_ensure_response( [ 'error' => Hyve_Connect::user_message( $imported ) ] );
+				if ( 'connect_lease_lost' === $imported->get_error_code() ) {
+					return $refuse( $imported->get_error_message() );
 				}
 
-				// Keep the hosted copy; deleting loses unimported content.
-				$warning     = Hyve_Connect::user_message( $imported );
-				$keep_hosted = true;
+				return $refuse(
+					$this->connect_is_unreachable( $imported )
+						? __( "Hyve Connect can't be reached, so your content can't be imported right now. Try again later, or choose to clear your knowledge base to disconnect now.", 'hyve-lite' )
+						: Hyve_Connect::user_message( $imported )
+				);
 			}
 		}
 
-		if ( ! $keep_hosted ) {
-			$deleted = Hyve_Connect::instance()->kb_delete_all();
+		// Best-effort so an unreachable service cannot trap the site; a wipe
+		// that could not run is retried.
+		$wipe_pending = false;
+		$deleted      = Hyve_Connect::instance()->kb_delete_all();
 
-			if ( is_wp_error( $deleted ) ) {
-				if ( ! $this->connect_is_unreachable( $deleted ) ) {
-					return rest_ensure_response( [ 'error' => Hyve_Connect::user_message( $deleted ) ] );
-				}
-
-				$warning = '' !== $warning ? $warning : Hyve_Connect::user_message( $deleted );
+		if ( is_wp_error( $deleted ) ) {
+			if ( ! $this->connect_is_unreachable( $deleted ) ) {
+				return $refuse( Hyve_Connect::user_message( $deleted ) );
 			}
+
+			// Recorded before the mode flips, so a re-enable always sees it;
+			// unrecorded, nothing would delete the hosted copy later.
+			if ( ! $this->table->connect_mark_wipe_pending() ) {
+				return $refuse( __( "Hyve Connect can't be reached, and your knowledge base there couldn't be scheduled for deletion. Try again later.", 'hyve-lite' ) );
+			}
+
+			$wipe_pending = true;
 		}
+
+		// The wipe, done or pending, covers every queued per-source delete.
+		wp_clear_scheduled_hook( DB_Table::CONNECT_DELETE_HOOK );
+		delete_option( DB_Table::CONNECT_DELETE_OPTION );
 
 		// Leave Connect before cleanup, else before_delete_post deletes each source.
 		// Patch the stored option so credentials stay encrypted as saved.
@@ -1685,7 +1815,7 @@ class API extends BaseAPI {
 		if ( 'clear' === $mode ) {
 			// Nothing indexed anywhere now: drop local bookkeeping too.
 			$this->connect_clear_local();
-		} elseif ( ! $keep_hosted ) {
+		} else {
 			// Drop sources that never reached the platform.
 			$this->connect_drop_unsynced();
 
@@ -1703,11 +1833,16 @@ class API extends BaseAPI {
 		delete_option( DB_Table::CONNECT_SYNC_OPTION );
 		Hyve_Connect::flush_stats();
 
+		if ( ! $wipe_pending ) {
+			return rest_ensure_response( true );
+		}
+
 		return rest_ensure_response(
-			'' !== $warning ? [
-				'success' => true,
-				'warning' => $warning,
-			] : true 
+			[
+				'success'     => true,
+				'warning'     => __( "Hyve Connect couldn't be reached, so your hosted knowledge base isn't deleted yet. Hyve keeps trying and deletes it as soon as Hyve Connect is reachable.", 'hyve-lite' ),
+				'wipePending' => true,
+			]
 		);
 	}
 
@@ -1760,60 +1895,80 @@ class API extends BaseAPI {
 			return false === $slash ? $model : substr( $model, $slash + 1 );
 		};
 
-		do {
-			$batch = $client->kb_export( $cursor, 50 );
+		try {
+			do {
+				$batch = $client->kb_export( $cursor, 50 );
 
-			if ( is_wp_error( $batch ) ) {
-				return $batch;
-			}
-
-			// The export vectors are only reusable if they share the local
-			// embedding space; importing a different model's vectors would make
-			// local search return garbage, so reject it (the user can "clear").
-			$model = isset( $batch['model'] ) ? (string) $batch['model'] : '';
-
-			if ( '' !== $model && $model_base( $model ) !== $model_base( OpenAI::EMBEDDING_MODEL ) ) {
-				return new \WP_Error(
-					'connect_import_model_mismatch',
-					__( 'The hosted content was indexed with a different embedding model and cannot be imported.', 'hyve-lite' )
-				);
-			}
-
-			$items = isset( $batch['items'] ) && is_array( $batch['items'] ) ? $batch['items'] : [];
-
-			foreach ( $items as $item ) {
-				$post_id = (int) ( $item['id'] ?? 0 );
-
-				// A source whose local post is gone would import as an unreachable
-				// ghost chunk (nothing to manage or display it): skip it.
-				if ( 0 === $post_id || false === get_post_status( $post_id ) ) {
-					continue;
+				if ( is_wp_error( $batch ) ) {
+					return $batch;
 				}
 
-				// Idempotent per post: clear any rows left by an earlier failed
-				// import once, before appending this run's chunks, so a retried
-				// disconnect never duplicates the knowledge base.
-				if ( ! isset( $seen[ $post_id ] ) ) {
+				// A long import keeps the lease; one that lost it writes nothing more.
+				$renewed = Lease::renew( DB_Table::CONNECT_WIPE_LOCK, $this->connect_lease );
+
+				if ( false === $renewed ) {
+					return new \WP_Error( 'connect_lease_lost', __( 'Another change to Hyve Connect took over while importing. Try again.', 'hyve-lite' ) );
+				}
+
+				$this->connect_lease = $renewed;
+
+				// The export vectors are only reusable if they share the local
+				// embedding space; importing a different model's vectors would make
+				// local search return garbage, so reject it (the user can "clear").
+				$model = isset( $batch['model'] ) ? (string) $batch['model'] : '';
+
+				if ( '' !== $model && $model_base( $model ) !== $model_base( OpenAI::EMBEDDING_MODEL ) ) {
+					return new \WP_Error(
+						'connect_import_model_mismatch',
+						__( 'The hosted content was indexed with a different embedding model and cannot be imported.', 'hyve-lite' )
+					);
+				}
+
+				$items = isset( $batch['items'] ) && is_array( $batch['items'] ) ? $batch['items'] : [];
+
+				foreach ( $items as $item ) {
+					$post_id = (int) ( $item['id'] ?? 0 );
+
+					// A source whose local post is gone would import as an unreachable
+					// ghost chunk (nothing to manage or display it): skip it.
+					if ( 0 === $post_id || false === get_post_status( $post_id ) ) {
+						continue;
+					}
+
+					// Idempotent per post: clear any rows left by an earlier failed
+					// import once, before appending this run's chunks, so a retried
+					// disconnect never duplicates the knowledge base.
+					if ( ! isset( $seen[ $post_id ] ) ) {
+						$this->table->delete_by_post_id( $post_id );
+						$seen[ $post_id ] = true;
+					}
+
+					$this->table->insert(
+						[
+							'post_id'         => $post_id,
+							'post_title'      => get_the_title( $post_id ),
+							'post_content'    => (string) ( $item['content'] ?? '' ),
+							'embedding_model' => OpenAI::EMBEDDING_MODEL,
+							'token_count'     => (int) ( $item['token_count'] ?? 0 ),
+							'embeddings'      => wp_json_encode( $item['embedding'] ?? [] ),
+							'post_status'     => 'processed',
+							'storage'         => 'WordPress',
+						]
+					);
+				}
+
+				$cursor = $batch['next_cursor'] ?? null;
+			} while ( ! empty( $cursor ) );
+		} finally {
+			// Read fresh on every exit, a failed page included: a source unpublished
+			// before or during the import, whose hosted delete may still be queued,
+			// stays out.
+			foreach ( array_keys( $seen ) as $post_id ) {
+				if ( ! DB_Table::source_is_public( $post_id ) || get_post_meta( $post_id, '_hyve_withdrawn', true ) ) {
 					$this->table->delete_by_post_id( $post_id );
-					$seen[ $post_id ] = true;
 				}
-
-				$this->table->insert(
-					[
-						'post_id'         => $post_id,
-						'post_title'      => get_the_title( $post_id ),
-						'post_content'    => (string) ( $item['content'] ?? '' ),
-						'embedding_model' => OpenAI::EMBEDDING_MODEL,
-						'token_count'     => (int) ( $item['token_count'] ?? 0 ),
-						'embeddings'      => wp_json_encode( $item['embedding'] ?? [] ),
-						'post_status'     => 'processed',
-						'storage'         => 'WordPress',
-					]
-				);
 			}
-
-			$cursor = $batch['next_cursor'] ?? null;
-		} while ( ! empty( $cursor ) );
+		}
 
 		return true;
 	}
@@ -1866,10 +2021,15 @@ class API extends BaseAPI {
 			],
 			true
 		);
+
+		// An unpublished source must not come back when it is published again.
+		delete_post_meta_by_key( '_hyve_withdrawn' );
 	}
 
 	/**
-	 * Forget every indexed source matching a meta query (disconnect cleanup).
+	 * Forget every indexed source matching a meta query (disconnect cleanup),
+	 * of every type and status: the picker offers types hidden from search,
+	 * and the sweep may not have reached a trashed source yet.
 	 *
 	 * @param array<int, array<string, mixed>> $meta_query    A meta_query clause list.
 	 * @param bool                             $delete_chunks Also delete each source's local chunk rows.
@@ -1877,7 +2037,9 @@ class API extends BaseAPI {
 	 * @return void
 	 */
 	private function connect_forget_sources( array $meta_query, $delete_chunks = false ) {
-		foreach ( $this->table->connect_source_ids( $meta_query ) as $post_id ) {
+		$types = array_values( array_unique( array_merge( array_values( get_post_types() ), [ 'hyve_docs' ] ) ) );
+
+		foreach ( $this->table->connect_source_ids( $meta_query, -1, array_values( get_post_stati() ), $types ) as $post_id ) {
 			$this->connect_forget_source( (int) $post_id, $delete_chunks );
 		}
 	}
@@ -2248,12 +2410,14 @@ class API extends BaseAPI {
 		$candidates = [];
 
 		foreach ( array_slice( $matched, 0, $limit ) as $article ) {
-			$article_data = $this->table->get_post_data( $article['id'] );
-			if ( empty( $article_data ) ) {
+			// Read live: the cached vectors can outlive a removed or withdrawn row.
+			$article_data = $this->table->get_chunk( $article['id'] );
+
+			if ( null === $article_data ) {
 				continue;
 			}
 
-			$post_id = (int) $this->table->get_post_id( $article['id'] );
+			$post_id = (int) $article_data['post_id'];
 
 			$candidates[] = [
 				'key'     => self::candidate_key( $post_id, (string) $article_data['post_content'] ),

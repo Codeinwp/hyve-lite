@@ -13,6 +13,8 @@ const DEFAULT_STATE = {
 	aiMode: AI_MODE,
 	connect: window.hyve.connect || null,
 	connectSync: window.hyve.connectSync || null,
+	// A disconnect left the hosted copy; deleting it is still pending.
+	hostedWipePending: Boolean( window.hyve.hostedWipePending ),
 	hasKey: Boolean( window.hyve.hasAPIKey ),
 	isQdrantActive: Boolean( window.hyve.isQdrantActive ),
 	stats: window.hyve.stats || {},
@@ -96,6 +98,12 @@ const actions = {
 			connectSync,
 		};
 	},
+	setHostedWipePending( hostedWipePending ) {
+		return {
+			type: 'SET_HOSTED_WIPE_PENDING',
+			hostedWipePending,
+		};
+	},
 	setAttentionCount( attentionCount ) {
 		return {
 			type: 'SET_ATTENTION_COUNT',
@@ -151,6 +159,9 @@ const selectors = {
 	},
 	getConnectSync( state ) {
 		return state.connectSync;
+	},
+	isHostedWipePending( state ) {
+		return state.hostedWipePending;
 	},
 	getAttentionCount( state ) {
 		return state.attentionCount;
@@ -224,6 +235,11 @@ const reducer = ( state = DEFAULT_STATE, action ) => {
 			return {
 				...state,
 				connectSync: action.connectSync,
+			};
+		case 'SET_HOSTED_WIPE_PENDING':
+			return {
+				...state,
+				hostedWipePending: action.hostedWipePending,
 			};
 		case 'SET_ATTENTION_COUNT':
 			return {

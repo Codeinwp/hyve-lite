@@ -241,9 +241,10 @@ class ConnectImportTest extends WP_UnitTestCase {
 	}
 
 	/**
-	 * Import-mode disconnect escapes when unreachable but keeps the hosted copy.
+	 * Import-mode disconnect needs the platform: when it is unreachable the
+	 * site stays connected and the hosted copy is kept. Clear still leaves.
 	 */
-	public function test_import_disconnect_escapes_but_keeps_hosted_when_unreachable() {
+	public function test_import_disconnect_is_refused_when_unreachable() {
 		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
 
 		$delete_called = false;
@@ -268,12 +269,12 @@ class ConnectImportTest extends WP_UnitTestCase {
 
 		$response = API::instance()->connect_disconnect( $request )->get_data();
 
-		// Escaped to self-hosted...
-		$this->assertSame( Hyve_Connect::MODE_SELF, \ThemeIsle\HyveLite\Main::get_settings()['ai_mode'] );
-		// ...surfaced a warning rather than a hard error...
+		// Still connected...
+		$this->assertSame( Hyve_Connect::MODE_CONNECT, \ThemeIsle\HyveLite\Main::get_settings()['ai_mode'] );
+		// ...with an error saying why...
 		$this->assertIsArray( $response );
-		$this->assertArrayHasKey( 'warning', $response );
-		// ...and never wiped the hosted copy it could not import.
+		$this->assertArrayHasKey( 'error', $response );
+		// ...and the hosted copy it could not import is untouched.
 		$this->assertFalse( $delete_called );
 	}
 
@@ -358,5 +359,166 @@ class ConnectImportTest extends WP_UnitTestCase {
 
 		// The empty plugin-owned source is forgotten (post deleted).
 		$this->assertNull( get_post( $empty ) );
+	}
+
+	/**
+	 * Import leaves out a source that is no longer published: its hosted
+	 * copy may outlive the withdrawal while a delete waits for a retry.
+	 */
+	public function test_import_skips_unpublished_sources() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		$published = self::factory()->post->create();
+		update_post_meta( $published, '_hyve_added', 1 );
+		$withdrawn = self::factory()->post->create( [ 'post_status' => 'draft' ] );
+		update_post_meta( $withdrawn, '_hyve_withdrawn', 1 );
+
+		$item = function ( $id ) {
+			return [
+				'id'          => $id,
+				'chunk_index' => 0,
+				'content'     => 'Chunk of ' . $id,
+				'embedding'   => [ 0.1 ],
+				'token_count' => 1,
+			];
+		};
+		$this->intercept(
+			[
+				'model'       => 'text-embedding-3-small',
+				'items'       => [ $item( $published ), $item( $withdrawn ) ],
+				'next_cursor' => null,
+			]
+		);
+
+		$request = new WP_REST_Request( 'POST', '/hyve/v1/connect/disconnect' );
+		$request->set_param( 'mode', 'import' );
+		API::instance()->connect_disconnect( $request );
+
+		$this->assertSame( 1, (int) DB_Table::instance()->get_count() );
+		$this->assertSame( 0, (int) ( DB_Table::instance()->get_counts_by_post_ids( [ $withdrawn ] )[ $withdrawn ] ?? 0 ) );
+	}
+
+	/**
+	 * A source unpublished while Import is reading later pages leaves no rows.
+	 */
+	public function test_import_drops_a_source_unpublished_meanwhile() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		$post_id = self::factory()->post->create();
+		update_post_meta( $post_id, '_hyve_added', 1 );
+		$chunk = function ( $index ) use ( $post_id ) {
+			return [
+				'id'          => $post_id,
+				'chunk_index' => $index,
+				'content'     => 'Chunk ' . $index,
+				'embedding'   => [ 0.1 ],
+				'token_count' => 1,
+			];
+		};
+
+		add_filter(
+			'pre_http_request',
+			function ( $pre, $args ) use ( $post_id, $chunk ) {
+				$body = json_decode( (string) $args['body'], true );
+				$data = [];
+
+				if ( 'export' === ( $body['action'] ?? '' ) && empty( $body['cursor'] ) ) {
+					$data = [
+						'model'       => 'text-embedding-3-small',
+						'items'       => [ $chunk( 0 ) ],
+						'next_cursor' => 'page-2',
+					];
+				} elseif ( 'export' === ( $body['action'] ?? '' ) ) {
+					// Withdrawn by another request while this page was on its
+					// way: written to the database, so this request's caches
+					// still say published.
+					global $wpdb;
+					// phpcs:disable WordPress.DB.DirectDatabaseQuery, WordPress.DB.SlowDBQuery -- simulates another request's writes.
+					$wpdb->update( $wpdb->posts, [ 'post_status' => 'draft' ], [ 'ID' => $post_id ] );
+					$wpdb->delete(
+						$wpdb->postmeta,
+						[
+							'post_id'  => $post_id,
+							'meta_key' => '_hyve_added',
+						]
+					);
+					$wpdb->insert(
+						$wpdb->postmeta,
+						[
+							'post_id'    => $post_id,
+							'meta_key'   => '_hyve_withdrawn',
+							'meta_value' => '1',
+						]
+					);
+					// phpcs:enable
+					DB_Table::instance()->delete_by_post_id( $post_id );
+					$data = [
+						'model'       => 'text-embedding-3-small',
+						'items'       => [ $chunk( 1 ) ],
+						'next_cursor' => null,
+					];
+				}
+
+				return [
+					'response' => [ 'code' => 200 ],
+					'body'     => 'event: job_complete' . "\n" . 'data: ' . wp_json_encode( $data ) . "\n\n",
+				];
+			},
+			10,
+			2
+		);
+
+		$request = new WP_REST_Request( 'POST', '/hyve/v1/connect/disconnect' );
+		$request->set_param( 'mode', 'import' );
+		API::instance()->connect_disconnect( $request );
+
+		$this->assertSame( 0, (int) ( DB_Table::instance()->get_counts_by_post_ids( [ $post_id ] )[ $post_id ] ?? 0 ) );
+	}
+
+	/**
+	 * An import that fails on a later page still leaves no rows for a source
+	 * that is no longer published.
+	 */
+	public function test_failed_import_leaves_no_rows_for_unpublished_sources() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		$withdrawn = self::factory()->post->create( [ 'post_status' => 'draft' ] );
+		update_post_meta( $withdrawn, '_hyve_withdrawn', 1 );
+
+		add_filter(
+			'pre_http_request',
+			function ( $pre, $args ) use ( $withdrawn ) {
+				$body = json_decode( (string) $args['body'], true );
+
+				if ( ! empty( $body['cursor'] ) ) {
+					return new \WP_Error( 'http_request_failed', 'Operation timed out.' );
+				}
+
+				$data = [
+					'model'       => 'text-embedding-3-small',
+					'items'       => [
+						[
+							'id'          => $withdrawn,
+							'chunk_index' => 0,
+							'content'     => 'Withdrawn chunk.',
+							'embedding'   => [ 0.1 ],
+							'token_count' => 1,
+						],
+					],
+					'next_cursor' => 'page-2',
+				];
+
+				return [
+					'response' => [ 'code' => 200 ],
+					'body'     => 'event: job_complete' . "\n" . 'data: ' . wp_json_encode( $data ) . "\n\n",
+				];
+			},
+			10,
+			2
+		);
+
+		$request = new WP_REST_Request( 'POST', '/hyve/v1/connect/disconnect' );
+		$request->set_param( 'mode', 'import' );
+		$response = API::instance()->connect_disconnect( $request )->get_data();
+
+		$this->assertArrayHasKey( 'error', $response );
+		$this->assertSame( 0, (int) ( DB_Table::instance()->get_counts_by_post_ids( [ $withdrawn ] )[ $withdrawn ] ?? 0 ) );
 	}
 }
