@@ -875,10 +875,11 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	}
 
 	/**
-	 * A stream whose reply could not be stored keeps its retry mark, so the
-	 * fallback retries the turn instead of being refused.
+	 * A stream whose reply could not be stored for the fallback still answers
+	 * the turn once: the fallback is refused rather than retried, and the
+	 * turn has one bot reply and one reply hook.
 	 */
-	public function test_reply_that_could_not_be_stored_leaves_the_retry() {
+	public function test_reply_that_could_not_be_stored_is_not_answered_again() {
 		$token = $this->start_stream();
 
 		$this->assertIsArray( $this->claim_job( $token ) );
@@ -887,16 +888,44 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 			return $old_value;
 		};
 
-		add_filter( 'pre_update_option__transient_hyve_stream_reply_' . $token, $blocked, 10, 2 );
-		API::keep_stream_reply( $token, $this->stream_reply() );
-		remove_filter( 'pre_update_option__transient_hyve_stream_reply_' . $token, $blocked, 10 );
+		$option    = '_transient_hyve_stream_reply_' . $token;
+		$responses = did_action( 'hyve_chat_response' );
 
-		$this->assertNotFalse( get_transient( 'hyve_stream_retry_' . $token ) );
+		add_filter( 'pre_update_option_' . $option, $blocked, 10, 2 );
+		$this->stream_connect(
+			$token,
+			[
+				'thread_id' => 'conv_visitor',
+				'answered'  => true,
+				'reply'     => '<p>Refunds take 14 days.</p>',
+			]
+		);
+		remove_filter( 'pre_update_option_' . $option, $blocked, 10 );
+		update_option(
+			'hyve_settings',
+			[
+				'ai_mode' => Hyve_Connect::MODE_SELF,
+				'api_key' => 'sk-test',
+			]
+		);
+		$this->reset_openai();
 
 		// The stream's hold expires.
 		delete_transient( 'hyve_stream_reply_' . $token );
 
-		$this->assertSame( 'resp_run1', $this->fall_back( $token )['query_run'] );
+		$this->assertArrayHasKey( 'error', $this->fall_back( $token ) );
+		$this->assertSame( 0, $this->model_runs() );
+		$this->assertSame( $responses + 1, did_action( 'hyve_chat_response' ) );
+
+		$threads = get_posts(
+			[
+				'post_type' => 'hyve_threads',
+				'fields'    => 'ids',
+			]
+		);
+		$senders = wp_list_pluck( get_post_meta( (int) $threads[0], '_hyve_thread_data', true ), 'sender' );
+
+		$this->assertSame( [ 'user', 'bot' ], array_values( $senders ) );
 	}
 
 	/**
@@ -947,6 +976,78 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 		$this->assertSame( 'completed', $this->poll( $token )['status'] );
 		$this->assertArrayHasKey( 'error', $overlap );
 		$this->assertSame( 0, $this->model_runs() );
+	}
+
+	/**
+	 * Write a stream's state the way another request does: straight to the
+	 * database, past this request's option cache.
+	 *
+	 * @param string $name  The transient name.
+	 * @param mixed  $value The value.
+	 */
+	private function write_from_another_request( $name, $value ) {
+		global $wpdb;
+
+		$rows = [
+			'_transient_timeout_' . $name => time() + 3 * MINUTE_IN_SECONDS,
+			'_transient_' . $name         => maybe_serialize( $value ),
+		];
+
+		foreach ( $rows as $option => $stored ) {
+			$wpdb->replace( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
+				$wpdb->options,
+				[
+					'option_name'  => $option,
+					'option_value' => $stored,
+					'autoload'     => 'off',
+				]
+			);
+		}
+	}
+
+	/**
+	 * A fallback that read the turn's state before the stream took the turn
+	 * decides from the state as stored after its own claim fails: it waits
+	 * for the stream instead of refusing the visitor or running the model.
+	 */
+	public function test_fallback_decides_from_state_stored_after_its_claim_fails() {
+		global $wpdb;
+
+		$token = $this->start_stream();
+
+		// The stream takes the turn between the fallback's first read and its claim.
+		add_action(
+			'deleted_transient',
+			function ( $transient ) use ( $token, $wpdb ) {
+				if ( 'hyve_stream_job_' . $token !== $transient ) {
+					return;
+				}
+
+				$wpdb->delete( $wpdb->options, [ 'option_name' => '_transient_hyve_stream_turn_' . $token ] ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
+				$this->write_from_another_request(
+					'hyve_stream_reply_' . $token,
+					[
+						'thread_id' => 'conv_visitor',
+						'data'      => null,
+					]
+				);
+				$this->write_from_another_request(
+					'hyve_stream_retry_' . $token,
+					[
+						'record_id' => null,
+						'thread_id' => 'conv_visitor',
+					]
+				);
+			}
+		);
+
+		$sent = $this->fall_back( $token );
+
+		$this->assertSame( $token, $sent['query_run'] ?? $sent );
+		$this->assertSame( 0, $this->model_runs() );
+
+		// The stream's retry mark is still its own.
+		$this->assertSame( '1', $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name = %s", '_transient_hyve_stream_retry_' . $token ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 	}
 
 	/**

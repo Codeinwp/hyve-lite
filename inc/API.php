@@ -4021,13 +4021,48 @@ class API extends BaseAPI {
 	 * @return mixed
 	 */
 	public static function claim_transient( $key ) {
-		$value = get_transient( $key );
+		$value = self::stored_transient( $key );
 
 		if ( false === $value || ! delete_transient( $key ) ) {
 			return null;
 		}
 
 		return $value;
+	}
+
+	/**
+	 * Read a transient as it is stored now. Without a persistent object
+	 * cache, WordPress keeps each option it read, or found missing, for the
+	 * rest of the request, and would miss what another request has written
+	 * or removed since.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param string $key The transient name.
+	 *
+	 * @return mixed The value, or false.
+	 */
+	private static function stored_transient( $key ) {
+		if ( wp_using_ext_object_cache() ) {
+			// Refreshes the cache's in-request copy.
+			wp_cache_get( $key, 'transient', true );
+
+			return get_transient( $key );
+		}
+
+		$options = array_flip( [ '_transient_' . $key, '_transient_timeout_' . $key ] );
+
+		foreach ( array_keys( $options ) as $option ) {
+			wp_cache_delete( $option, 'options' );
+		}
+
+		$missing = wp_cache_get( 'notoptions', 'options' );
+
+		if ( is_array( $missing ) && array_intersect_key( $missing, $options ) ) {
+			wp_cache_set( 'notoptions', array_diff_key( $missing, $options ), 'options' );
+		}
+
+		return get_transient( $key );
 	}
 
 	/**
@@ -4136,7 +4171,7 @@ class API extends BaseAPI {
 			return;
 		}
 
-		$kept = set_transient(
+		set_transient(
 			self::STREAM_REPLY_PREFIX . $token,
 			[
 				'thread_id' => isset( $data['thread_id'] ) ? (string) $data['thread_id'] : '',
@@ -4145,9 +4180,10 @@ class API extends BaseAPI {
 			10 * MINUTE_IN_SECONDS
 		);
 
-		// Removed only once the reply is kept: a reply that could not be
-		// stored leaves the fallback its retry instead of a refusal.
-		if ( $kept && empty( $data['failed'] ) ) {
+		// Removed after the reply, so a poll never sees a complete reply as
+		// retryable, and even when the reply could not be stored: the turn is
+		// answered once, and a fallback without its reply is refused.
+		if ( empty( $data['failed'] ) ) {
 			delete_transient( self::STREAM_RETRY_PREFIX . $token );
 		}
 	}
@@ -4164,7 +4200,8 @@ class API extends BaseAPI {
 	 * @return string
 	 */
 	private static function stream_state( $token ) {
-		$reply = get_transient( self::STREAM_REPLY_PREFIX . $token );
+		// As stored now: a fallback reads this again after the stream took its turn.
+		$reply = self::stored_transient( self::STREAM_REPLY_PREFIX . $token );
 		$data  = is_array( $reply ) && isset( $reply['data'] ) ? $reply['data'] : null;
 
 		if ( is_array( $reply ) && ! is_array( $data ) ) {
@@ -4176,7 +4213,7 @@ class API extends BaseAPI {
 		}
 
 		// Covers a failed or cut-off reply, and a stream that died: its hold expired.
-		return false !== get_transient( self::STREAM_RETRY_PREFIX . $token ) ? 'retry' : '';
+		return false !== self::stored_transient( self::STREAM_RETRY_PREFIX . $token ) ? 'retry' : '';
 	}
 
 	/**
