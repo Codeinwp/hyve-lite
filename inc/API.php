@@ -4300,6 +4300,10 @@ class API extends BaseAPI {
 			return [ 'error' => __( 'No messages found.', 'hyve-lite' ) ];
 		}
 
+		// A served turn is answered: a retry mark the stream failed to remove
+		// must not let a later fallback with the token run it again.
+		delete_transient( self::STREAM_RETRY_PREFIX . $run_id );
+
 		return array_merge( $reply['data'], [ 'status' => 'completed' ] );
 	}
 
@@ -4510,6 +4514,9 @@ class API extends BaseAPI {
 	 */
 	private function turn_record( $thread_id, $record_id, $message ) {
 		if ( null !== $this->retry_record ) {
+			// Its reply is recorded under this conversation, in either mode.
+			Threads::adopt_thread_id( $this->retry_record, $thread_id );
+
 			return $this->retry_record;
 		}
 

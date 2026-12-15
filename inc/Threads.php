@@ -178,6 +178,29 @@ class Threads {
 	}
 
 	/**
+	 * Give a thread with no conversation id (a failed first turn recorded it
+	 * before one was minted) the id of the conversation that continues it.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param int    $record_id The thread post ID.
+	 * @param string $thread_id The conversation id.
+	 *
+	 * @return void
+	 */
+	public static function adopt_thread_id( $record_id, $thread_id ) {
+		if (
+			'' === (string) $thread_id ||
+			'hyve_threads' !== get_post_type( $record_id ) ||
+			'' !== (string) get_post_meta( $record_id, '_hyve_thread_id', true )
+		) {
+			return;
+		}
+
+		update_post_meta( $record_id, '_hyve_thread_id', (string) $thread_id );
+	}
+
+	/**
 	 * Apply the reply markup policy to a stored transcript's bot entries, so
 	 * conversations recorded before it render safely in Messages.
 	 *

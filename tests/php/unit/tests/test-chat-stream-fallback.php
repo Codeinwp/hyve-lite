@@ -900,6 +900,75 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A served streamed turn is never retried, even when the stream failed
+	 * to remove its retry mark.
+	 */
+	public function test_served_turn_is_not_retried_when_its_mark_survived() {
+		$token = $this->start_stream();
+
+		$this->assertIsArray( $this->claim_job( $token ) );
+
+		API::keep_stream_reply( $token, $this->stream_reply() );
+
+		// The stream ended before its cleanup, or the delete failed.
+		API::allow_stream_retry( $token, 41, 'conv_visitor' );
+
+		$this->assertSame( 'completed', $this->poll( $token )['status'] );
+
+		$this->requests = [];
+
+		$this->assertArrayHasKey( 'error', $this->fall_back( $token ) );
+		$this->assertSame( 0, $this->model_runs() );
+	}
+
+	/**
+	 * A failed Connect first turn retried after the site switched to
+	 * self-hosted records its reply on the stream's record.
+	 */
+	public function test_retry_after_a_mode_switch_records_the_reply_on_the_stream_record() {
+		$token = $this->start_stream();
+
+		$this->assertIsArray( $this->claim_job( $token ) );
+		$this->stream_connect( $token, new WP_Error( 'connect_unavailable', 'Down.' ), '' );
+
+		// The site switches back to self-hosted before the widget falls back.
+		update_option(
+			'hyve_settings',
+			[
+				'ai_mode' => Hyve_Connect::MODE_SELF,
+				'api_key' => 'sk-test',
+			]
+		);
+		$this->reset_openai();
+
+		$sent = $this->chat(
+			'POST',
+			[
+				'message'      => 'Hello?',
+				'stream_token' => $token,
+			]
+		)->get_data();
+
+		$this->assertSame( 'resp_run1', $sent['query_run'] );
+
+		$reply = $this->chat(
+			'GET',
+			[
+				'run_id'    => $sent['query_run'],
+				'thread_id' => $sent['thread_id'],
+				'record_id' => $sent['record_id'],
+			]
+		)->get_data();
+
+		$this->assertSame( 'completed', $reply['status'] );
+		$this->assertSame( 1, (int) Threads::get_thread_count() );
+
+		$senders = wp_list_pluck( get_post_meta( (int) $sent['record_id'], '_hyve_thread_data', true ), 'sender' );
+
+		$this->assertSame( [ 'user', 'event', 'bot' ], array_values( $senders ) );
+	}
+
+	/**
 	 * A stream token must have a token's shape.
 	 */
 	public function test_stream_token_shape() {
@@ -918,12 +987,13 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	/**
 	 * Run the Connect stream for a turn against a faked platform result.
 	 *
-	 * @param string $turn   The turn token.
-	 * @param mixed  $result The platform's terminal result, or a WP_Error.
+	 * @param string $turn      The turn token.
+	 * @param mixed  $result    The platform's terminal result, or a WP_Error.
+	 * @param string $thread_id The job's conversation id ('' on a first turn).
 	 *
 	 * @return string The SSE frames sent.
 	 */
-	private function stream_connect( $turn, $result ) {
+	private function stream_connect( $turn, $result, $thread_id = 'th-1' ) {
 		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
 
 		$client = new class() extends Hyve_Connect {
@@ -967,7 +1037,7 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 		$stream->setAccessible( true );
 
 		try {
-			$stream->invoke( new Stream(), $turn, 'Hello?', 'th-1', null, false, Main::get_settings(), 'No answer.' );
+			$stream->invoke( new Stream(), $turn, 'Hello?', $thread_id, null, false, Main::get_settings(), 'No answer.' );
 		} finally {
 			ob_end_clean();
 			$property->setValue( null, null );
