@@ -458,11 +458,13 @@ class Stream {
 
 		$payload['debug'] = API::finalize_chat_debug( $debug, $extra, $payload );
 
+		// Kept before the reply hook, so a request that dies in a listener
+		// leaves its fallback this reply, not a retry that answers again.
+		API::keep_stream_reply( $turn, $data );
+
 		if ( ! $is_test ) {
 			do_action( 'hyve_chat_response', $result['id'], $thread_id, $message, $record_id, $payload, $final );
 		}
-
-		API::keep_stream_reply( $turn, $data );
 
 		$this->send_event( 'done', $data );
 
@@ -607,13 +609,15 @@ class Stream {
 			$payload
 		);
 
+		// Kept before the reply hook, so a request that dies in a listener
+		// leaves its fallback this reply, not a retry that answers again.
+		API::keep_stream_reply( $token, $data );
+
 		if ( ! $is_test ) {
 			API::cache_question_vector( $message, isset( $result['question_embedding'] ) ? $result['question_embedding'] : null );
 
 			do_action( 'hyve_chat_response', $thread, $thread, $message, $record_id, $payload, $final );
 		}
-
-		API::keep_stream_reply( $token, $data );
 
 		$this->send_event( 'done', $data );
 	}
@@ -673,8 +677,8 @@ class Stream {
 			$data['code'] = 'kb_empty';
 		}
 
-		API::instance()->record_chat_failure( $thread_id, $record_id, $message, $is_test, $code, $detail );
 		API::keep_stream_reply( $token, $data );
+		API::instance()->record_chat_failure( $thread_id, $record_id, $message, $is_test, $code, $detail );
 
 		$this->send_event( 'done', $data );
 	}

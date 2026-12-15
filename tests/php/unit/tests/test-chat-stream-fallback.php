@@ -656,6 +656,54 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A stream that dies in a reply listener has already kept its reply, so
+	 * the waiting fallback is served it, not a retry that answers again.
+	 */
+	public function test_stream_that_dies_in_a_reply_listener_is_not_answered_again() {
+		$token = $this->start_stream();
+
+		$this->assertIsArray( $this->claim_job( $token ) );
+		$this->assertSame( $token, $this->fall_back( $token )['query_run'] );
+
+		$listener = function () {
+			throw new RuntimeException( 'Listener died.' );
+		};
+
+		add_action( 'hyve_chat_response', $listener );
+
+		try {
+			$this->stream_connect(
+				$token,
+				[
+					'thread_id' => 'conv_visitor',
+					'answered'  => true,
+					'reply'     => '<p>Refunds take 14 days.</p>',
+				]
+			);
+			$this->fail( 'The listener should have ended the stream.' );
+		} catch ( RuntimeException $e ) {
+			$this->assertSame( 'Listener died.', $e->getMessage() );
+		} finally {
+			remove_action( 'hyve_chat_response', $listener );
+			update_option(
+				'hyve_settings',
+				[
+					'ai_mode' => Hyve_Connect::MODE_SELF,
+					'api_key' => 'sk-test',
+				]
+			);
+			$this->reset_openai();
+		}
+
+		$reply = $this->poll( $token );
+
+		$this->assertSame( 'completed', $reply['status'] );
+		$this->assertStringContainsString( 'Refunds take 14 days.', $reply['message'] );
+		$this->assertArrayHasKey( 'error', $this->fall_back( $token ) );
+		$this->assertSame( 0, $this->model_runs() );
+	}
+
+	/**
 	 * A stream token must have a token's shape.
 	 */
 	public function test_stream_token_shape() {
@@ -721,10 +769,13 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 
 		$stream = new ReflectionMethod( Stream::class, 'stream_connect' );
 		$stream->setAccessible( true );
-		$stream->invoke( new Stream(), $turn, 'Hello?', 'th-1', null, false, Main::get_settings(), 'No answer.' );
 
-		ob_end_clean();
-		$property->setValue( null, null );
+		try {
+			$stream->invoke( new Stream(), $turn, 'Hello?', 'th-1', null, false, Main::get_settings(), 'No answer.' );
+		} finally {
+			ob_end_clean();
+			$property->setValue( null, null );
+		}
 
 		return $events;
 	}
