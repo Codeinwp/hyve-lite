@@ -202,7 +202,87 @@ class Test_Threads_Capabilities extends WP_XMLRPC_UnitTestCase {
 			$response = rest_do_request( new WP_REST_Request( 'GET', '/hyve/v1/threads' ) );
 
 			$this->assertSame( 200, $response->get_status(), $label );
-			$this->assertContains( $this->record_id, wp_list_pluck( $response->get_data()['posts'], 'ID' ), $label );
+
+			$titles = wp_list_pluck( $response->get_data()['posts'], 'title', 'ID' );
+
+			$this->assertSame( 'Hi, I am Sam Dummy', $titles[ $this->record_id ] ?? null, $label );
+		}
+	}
+
+	/**
+	 * Store an approved comment on the thread, as a site might hold from before the fix.
+	 *
+	 * @return void
+	 */
+	private function add_stored_comment() {
+		self::factory()->comment->create(
+			[
+				'comment_post_ID'  => $this->record_id,
+				'comment_approved' => '1',
+				'comment_content'  => 'probe',
+			]
+		);
+	}
+
+	/**
+	 * A thread's title doesn't reach users without `hyve_read_messages` through core output.
+	 */
+	public function test_core_output_hides_thread_title() {
+		$this->add_stored_comment();
+
+		wp_set_current_user( 0 );
+
+		$this->assertStringNotContainsString( 'Sam Dummy', get_the_title( $this->record_id ) );
+
+		ob_start();
+		the_widget( 'WP_Widget_Recent_Comments' );
+		$widget = (string) ob_get_clean();
+
+		$this->assertStringContainsString( 'Chat thread', $widget );
+		$this->assertStringNotContainsString( 'Sam Dummy', $widget );
+		$block = render_block(
+			[
+				'blockName'    => 'core/latest-comments',
+				'attrs'        => [],
+				'innerBlocks'  => [],
+				'innerHTML'    => '',
+				'innerContent' => [],
+			]
+		);
+
+		$this->assertStringContainsString( 'Chat thread', $block );
+		$this->assertStringNotContainsString( 'Sam Dummy', $block );
+
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'contributor' ] ) );
+
+		$this->assertStringNotContainsString( 'Sam Dummy', _draft_or_post_title( $this->record_id ) );
+	}
+
+	/**
+	 * An Editor moderating comments doesn't get the thread title from XML-RPC.
+	 */
+	public function test_editor_get_comments_hides_thread_title() {
+		$this->add_stored_comment();
+		self::make_user_by_role( 'editor' );
+
+		$comments = $this->myxmlrpcserver->wp_getComments( [ 1, 'editor', 'editor', [ 'post_id' => $this->record_id ] ] );
+
+		$this->assertIsArray( $comments );
+		$this->assertNotEmpty( $comments );
+
+		foreach ( $comments as $comment ) {
+			$this->assertStringNotContainsString( 'Sam Dummy', $comment['post_title'] );
+		}
+	}
+
+	/**
+	 * Users who can read threads still see the real title.
+	 */
+	public function test_readers_see_thread_title() {
+		foreach ( [ self::factory()->user->create( [ 'role' => 'administrator' ] ), $this->create_support_user() ] as $user_id ) {
+			wp_set_current_user( $user_id );
+
+			$this->assertSame( 'Hi, I am Sam Dummy', get_the_title( $this->record_id ) );
 		}
 	}
 }

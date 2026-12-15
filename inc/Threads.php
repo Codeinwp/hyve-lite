@@ -25,13 +25,14 @@ class Threads {
 		add_filter( 'hyve_chat_request', [ $this, 'record_thread' ], 10, 3 );
 		add_filter( 'comments_open', [ $this, 'close_comments' ], 10, 2 );
 		add_filter( 'pings_open', [ $this, 'close_comments' ], 10, 2 );
+		add_filter( 'the_title', [ $this, 'hide_title' ], 10, 2 );
 	}
 
 	/**
 	 * Keep comments and pings closed on threads, including ones stored open.
 	 *
-	 * @param bool         $open    Whether the post is open.
-	 * @param int|\WP_Post $post_id Post ID or object.
+	 * @param bool $open    Whether the post is open.
+	 * @param int  $post_id Post ID.
 	 *
 	 * @return bool
 	 */
@@ -41,6 +42,23 @@ class Threads {
 		}
 
 		return $open;
+	}
+
+	/**
+	 * Hide a thread's title, the visitor's first message, from users who can't
+	 * read threads. Core prints it in comment widgets, feeds and admin screens.
+	 *
+	 * @param string $title   Post title.
+	 * @param int    $post_id Post ID.
+	 *
+	 * @return string
+	 */
+	public function hide_title( $title, $post_id = 0 ) {
+		if ( $post_id && 'hyve_threads' === get_post_type( $post_id ) && ! current_user_can( 'read_post', $post_id ) ) {
+			return __( 'Chat thread', 'hyve-lite' );
+		}
+
+		return $title;
 	}
 
 	/**
