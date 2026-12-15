@@ -397,10 +397,12 @@ class Stream {
 		// poll flow's contract so logging and analytics are unaffected. Test chats
 		// from the admin live preview are never recorded.
 		if ( ! $is_test ) {
-			$record_id = apply_filters( 'hyve_chat_request', $thread_id, $record_id, $message );
-
-			// A retry after this request dies reuses the record instead.
-			API::allow_stream_retry( $turn, $record_id );
+			$record_id = $this->record_request(
+				$turn,
+				function () use ( $thread_id, $record_id, $message ) {
+					return apply_filters( 'hyve_chat_request', $thread_id, $record_id, $message );
+				}
+			);
 		}
 
 		$data = [
@@ -566,10 +568,12 @@ class Stream {
 		}
 
 		if ( ! $is_test ) {
-			$record_id = apply_filters( 'hyve_chat_request', $thread, $record_id, $message );
-
-			// A retry after this request dies reuses the record instead.
-			API::allow_stream_retry( $token, $record_id );
+			$record_id = $this->record_request(
+				$token,
+				function () use ( $thread, $record_id, $message ) {
+					return apply_filters( 'hyve_chat_request', $thread, $record_id, $message );
+				}
+			);
 		}
 
 		$data = [
@@ -623,6 +627,38 @@ class Stream {
 	}
 
 	/**
+	 * Run a step that stores the visitor's message through
+	 * `hyve_chat_request`, and save the record for a retry as soon as Threads
+	 * stores it (priority 10). A retry after a later listener ends the
+	 * request then reuses the record instead of storing the message again.
+	 *
+	 * @param string   $token  Stream turn token.
+	 * @param callable $record Stores the message and returns its record.
+	 *
+	 * @return mixed The record.
+	 */
+	private function record_request( $token, $record ) {
+		$track = static function ( $record_id ) use ( $token ) {
+			API::allow_stream_retry( $token, $record_id );
+
+			return $record_id;
+		};
+
+		add_filter( 'hyve_chat_request', $track, 11 );
+
+		try {
+			$record_id = $record();
+		} finally {
+			remove_filter( 'hyve_chat_request', $track, 11 );
+		}
+
+		// A later listener may have changed the record.
+		API::allow_stream_retry( $token, $record_id );
+
+		return $record_id;
+	}
+
+	/**
 	 * Record a failed stream's turn. A poll fallback retries it once on the
 	 * same record instead of recording the message again; without one (the
 	 * connection ended after text arrived) the turn is still recorded.
@@ -638,9 +674,13 @@ class Stream {
 	 * @return void
 	 */
 	private function record_failed_stream( $token, $thread_id, $record_id, $message, $is_test, $code, $detail ) {
-		$recorded = API::instance()->record_chat_failure( $thread_id, $record_id, $message, $is_test, $code, $detail );
+		$recorded = $this->record_request(
+			$token,
+			function () use ( $thread_id, $record_id, $message, $is_test, $code, $detail ) {
+				return API::instance()->record_chat_failure( $thread_id, $record_id, $message, $is_test, $code, $detail );
+			}
+		);
 
-		API::allow_stream_retry( $token, $recorded );
 		API::keep_stream_reply(
 			$token,
 			[

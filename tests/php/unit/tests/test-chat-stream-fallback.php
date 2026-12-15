@@ -704,6 +704,75 @@ class Test_Chat_Stream_Fallback extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A stream that dies in a later `hyve_chat_request` listener, after the
+	 * visitor's message is stored, leaves its retry that record: the retry
+	 * stores the message no second time, on the reply and failure paths.
+	 */
+	public function test_stream_that_dies_after_storing_the_message_is_retried_on_its_record() {
+		$results = [
+			'reply'   => [
+				'thread_id' => 'conv_visitor',
+				'answered'  => true,
+				'reply'     => '<p>Refunds take 14 days.</p>',
+			],
+			'failure' => new WP_Error( 'connect_unavailable', 'Down.' ),
+		];
+
+		foreach ( $results as $path => $result ) {
+			$token = $this->start_stream();
+
+			$this->assertIsArray( $this->claim_job( $token ), $path );
+
+			$listener = function () {
+				throw new RuntimeException( 'Listener died.' );
+			};
+
+			add_filter( 'hyve_chat_request', $listener, 20 );
+
+			try {
+				$this->stream_connect( $token, $result );
+				$this->fail( 'The listener should have ended the stream.' );
+			} catch ( RuntimeException $e ) {
+				$this->assertSame( 'Listener died.', $e->getMessage(), $path );
+			} finally {
+				remove_filter( 'hyve_chat_request', $listener, 20 );
+				update_option(
+					'hyve_settings',
+					[
+						'ai_mode' => Hyve_Connect::MODE_SELF,
+						'api_key' => 'sk-test',
+					]
+				);
+				$this->reset_openai();
+			}
+
+			$threads = get_posts(
+				[
+					'post_type' => 'hyve_threads',
+					'fields'    => 'ids',
+				]
+			);
+
+			$this->assertCount( 1, $threads, $path );
+
+			// The stream's hold expires.
+			delete_transient( 'hyve_stream_reply_' . $token );
+
+			$sent = $this->fall_back( $token );
+
+			$this->assertSame( 'resp_run1', $sent['query_run'], $path );
+			$this->assertSame( (int) $threads[0], (int) $sent['record_id'], $path );
+			$this->assertSame( 1, (int) Threads::get_thread_count(), $path );
+
+			$senders = wp_list_pluck( get_post_meta( (int) $threads[0], '_hyve_thread_data', true ), 'sender' );
+
+			$this->assertSame( 1, count( array_keys( $senders, 'user', true ) ), $path );
+
+			wp_delete_post( (int) $threads[0], true );
+		}
+	}
+
+	/**
 	 * A stream token must have a token's shape.
 	 */
 	public function test_stream_token_shape() {
