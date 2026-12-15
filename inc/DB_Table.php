@@ -3589,7 +3589,9 @@ class DB_Table {
 			// the post restorable.
 			update_post_meta( $post_id, '_hyve_withdrawn', 1 );
 
-			// The flag goes next: queue workers and uploads check it.
+			// The flag goes next: queue workers and uploads check it. A request
+			// killed between here and the remote delete keeps the copies; an
+			// accepted gap until a durable per-post queue finishes withdrawals.
 			delete_post_meta( $post_id, '_hyve_added' );
 
 			foreach ( [ '_hyve_needs_update', '_hyve_connect_update_attempts', '_hyve_processing_error', '_hyve_moderation_failed', '_hyve_moderation_review', '_hyve_post_processing' ] as $key ) {
