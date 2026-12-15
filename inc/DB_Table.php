@@ -1323,6 +1323,11 @@ class DB_Table {
 			return new \WP_Error( 'missing_post', __( 'Missing post reference.', 'hyve-lite' ) );
 		}
 
+		// Only a flag already set is settled by this upload: one set while it
+		// runs (an edit, or a late delete's requeue) asks for another.
+		wp_cache_delete( (int) $post_id, 'post_meta' );
+		$flagged = '' !== (string) get_post_meta( $post_id, '_hyve_needs_update', true );
+
 		$document = $this->connect_document( (int) $post_id, $doc );
 		$result   = Hyve_Connect::instance()->kb_upsert( [ $document ] );
 
@@ -1408,7 +1413,10 @@ class DB_Table {
 		if ( $persist_moderation ) {
 			delete_post_meta( $post_id, '_hyve_moderation_failed' );
 			delete_post_meta( $post_id, '_hyve_moderation_review' );
-			delete_post_meta( $post_id, '_hyve_needs_update' );
+
+			if ( $flagged ) {
+				delete_post_meta( $post_id, '_hyve_needs_update' );
+			}
 		}
 
 		Hyve_Connect::flush_stats();
@@ -2670,16 +2678,32 @@ class DB_Table {
 			return;
 		}
 
-		$result = Hyve_Connect::instance()->kb_delete( $pending );
+		// A source back in the knowledge base keeps its hosted copy: its
+		// upload replaces the old one. One that comes back meanwhile is
+		// requeued below.
+		$send = array_values(
+			array_filter(
+				$pending,
+				function ( $post_id ) {
+					wp_cache_delete( $post_id, 'post_meta' );
 
-		if ( is_wp_error( $result ) ) {
-			wp_schedule_single_event( time() + 300, self::CONNECT_DELETE_HOOK );
-			return;
+					return '' === (string) get_post_meta( $post_id, '_hyve_added', true );
+				}
+			)
+		);
+
+		if ( ! empty( $send ) ) {
+			$result = Hyve_Connect::instance()->kb_delete( $send );
+
+			if ( is_wp_error( $result ) ) {
+				wp_schedule_single_event( time() + 300, self::CONNECT_DELETE_HOOK );
+				return;
+			}
 		}
 
 		// Flagged first: a request stopped after the acknowledgement keeps the
 		// duty, and a flag that couldn't be written keeps the ids queued.
-		if ( ! $this->requeue_restored( $pending ) ) {
+		if ( ! $this->requeue_restored( $send ) ) {
 			wp_schedule_single_event( time() + 300, self::CONNECT_DELETE_HOOK );
 			return;
 		}

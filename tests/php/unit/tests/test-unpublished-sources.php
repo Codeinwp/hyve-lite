@@ -1072,13 +1072,59 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Connect: a late delete that lands during the update cron's upload of
+	 * the republished post keeps the post flagged for another upload.
+	 */
+	public function test_connect_requeue_during_an_update_upload_survives_it() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		$post_id = self::factory()->post->create( [ 'post_content' => 'Republished text.' ] );
+		update_post_meta( $post_id, '_hyve_added', 1 );
+		update_post_meta( $post_id, '_hyve_connect_synced_hash', 'HASH' );
+		update_post_meta( $post_id, '_hyve_needs_update', 1 );
+		$this->on_upsert = function () use ( $post_id ) {
+			$this->on_upsert = null;
+			// The withdrawal's delete lands after this upload and requeues the post.
+			delete_post_meta( $post_id, '_hyve_connect_synced_hash' );
+			update_post_meta( $post_id, '_hyve_needs_update', 1 );
+		};
+
+		DB_Table::instance()->update_posts();
+
+		$this->assertSame( '1', get_post_meta( $post_id, '_hyve_needs_update', true ) );
+	}
+
+	/**
+	 * Connect: the delete retry skips a source that came back since it was
+	 * queued, so its new hosted copy stays.
+	 */
+	public function test_connect_delete_retry_skips_a_source_that_came_back() {
+		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
+		$back = self::factory()->post->create();
+		update_post_meta( $back, '_hyve_added', 1 );
+		update_post_meta( $back, '_hyve_connect_synced_hash', 'NEW' );
+		update_option( DB_Table::CONNECT_DELETE_OPTION, [ $back, 404 ] );
+
+		DB_Table::instance()->connect_run_deletes();
+
+		$deletes = $this->kb_requests( 'delete' );
+		$this->assertCount( 1, $deletes );
+		$this->assertSame( [ 404 ], array_map( 'intval', $deletes[0]['ids'] ) );
+		$this->assertSame( 'NEW', get_post_meta( $back, '_hyve_connect_synced_hash', true ) );
+		$this->assertFalse( get_option( DB_Table::CONNECT_DELETE_OPTION ) );
+	}
+
+	/**
 	 * Connect: the delete retry keeps its ids queued when a restored
 	 * source's re-index flag can't be written.
 	 */
 	public function test_connect_delete_retry_keeps_ids_when_the_requeue_fails() {
 		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
 		$post_id = self::factory()->post->create();
-		update_post_meta( $post_id, '_hyve_added', 1 );
+		// Restored while the delete is in flight.
+		$this->on_delete = function () use ( $post_id ) {
+			$this->on_delete = null;
+			update_post_meta( $post_id, '_hyve_added', 1 );
+		};
 		update_option( DB_Table::CONNECT_DELETE_OPTION, [ $post_id ] );
 		$fail = function ( $check, $object_id, $meta_key ) {
 			return '_hyve_needs_update' === $meta_key ? false : $check;
@@ -1101,7 +1147,11 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 	public function test_connect_late_delete_of_a_restored_source_uploads_it_again() {
 		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
 		$post_id = self::factory()->post->create();
-		update_post_meta( $post_id, '_hyve_added', 1 );
+		// Restored while the delete is in flight.
+		$this->on_delete = function () use ( $post_id ) {
+			$this->on_delete = null;
+			update_post_meta( $post_id, '_hyve_added', 1 );
+		};
 		update_post_meta( $post_id, '_hyve_connect_synced_hash', 'HASH' );
 		update_option( DB_Table::CONNECT_DELETE_OPTION, [ $post_id ] );
 
@@ -1119,7 +1169,11 @@ class UnpublishedSourcesTest extends WP_UnitTestCase {
 	public function test_connect_delete_retry_flags_a_restored_source_before_acknowledging() {
 		update_option( 'hyve_settings', [ 'ai_mode' => Hyve_Connect::MODE_CONNECT ] );
 		$post_id = self::factory()->post->create();
-		update_post_meta( $post_id, '_hyve_added', 1 );
+		// Restored while the delete is in flight.
+		$this->on_delete = function () use ( $post_id ) {
+			$this->on_delete = null;
+			update_post_meta( $post_id, '_hyve_added', 1 );
+		};
 		update_post_meta( $post_id, '_hyve_connect_synced_hash', 'HASH' );
 		update_option( DB_Table::CONNECT_DELETE_OPTION, [ $post_id ] );
 		$stop = function () {
