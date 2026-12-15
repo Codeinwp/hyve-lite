@@ -115,6 +115,17 @@ class Test_Stream extends WP_UnitTestCase {
 			}
 		);
 
+		set_transient(
+			'hyve_run_resp_test',
+			[
+				'thread_id' => 'conv_local',
+				'record_id' => null,
+				'message'   => 'Hi',
+				'is_test'   => true,
+			],
+			HOUR_IN_SECONDS
+		);
+
 		$request = new WP_REST_Request( 'GET', '/hyve/v1/chat' );
 		$request->set_param( 'run_id', 'resp_test' );
 		$request->set_param( 'thread_id', 'conv_local' );

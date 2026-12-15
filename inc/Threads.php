@@ -12,6 +12,15 @@ namespace ThemeIsle\HyveLite;
  */
 class Threads {
 
+	/**
+	 * Longest thread title, in characters. The whole message stays in the transcript.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var int
+	 */
+	public const TITLE_MAX_CHARS = 200;
+
 	public const CHART_DATA_TRANSIENT = 'hyve_charts_data';
 
 	public const MESSAGES_COUNT_TRANSIENT = 'hyve_messages_count';
@@ -472,6 +481,29 @@ class Threads {
 	}
 
 	/**
+	 * Give a thread with no conversation id (a failed first turn recorded it
+	 * before one was minted) the id of the conversation that continues it.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @param int    $record_id The thread post ID.
+	 * @param string $thread_id The conversation id.
+	 *
+	 * @return void
+	 */
+	public static function adopt_thread_id( $record_id, $thread_id ) {
+		if (
+			'' === (string) $thread_id ||
+			'hyve_threads' !== get_post_type( $record_id ) ||
+			'' !== (string) get_post_meta( $record_id, '_hyve_thread_id', true )
+		) {
+			return;
+		}
+
+		update_post_meta( $record_id, '_hyve_thread_id', (string) $thread_id );
+	}
+
+	/**
 	 * Apply the reply markup policy to a stored transcript's bot entries, so
 	 * conversations recorded before it render safely in Messages.
 	 *
@@ -531,6 +563,11 @@ class Threads {
 	 * @return int
 	 */
 	public static function create_thread( $title, $data ) {
+		// A whole long message would not fit the title column, and the insert would fail.
+		if ( mb_strlen( $title ) > self::TITLE_MAX_CHARS ) {
+			$title = wp_html_excerpt( $title, self::TITLE_MAX_CHARS, '…' );
+		}
+
 		$post_id = wp_insert_post(
 			[
 				// Core reads the stored title in places no filter reaches, so the

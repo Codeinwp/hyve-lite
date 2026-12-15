@@ -335,7 +335,7 @@ class EmptyKbTest extends WP_UnitTestCase {
 
 		$stream = new ReflectionMethod( Stream::class, 'stream_connect' );
 		$stream->setAccessible( true );
-		$stream->invoke( new Stream(), 'Hello?', 'th-empty', null, false, Main::get_settings(), 'Nothing here yet.' );
+		$stream->invoke( new Stream(), '', 'Hello?', 'th-empty', null, false, Main::get_settings(), 'Nothing here yet.' );
 
 		ob_end_clean();
 
@@ -403,7 +403,7 @@ class EmptyKbTest extends WP_UnitTestCase {
 
 		$stream = new ReflectionMethod( Stream::class, 'stream_connect' );
 		$stream->setAccessible( true );
-		$stream->invoke( new Stream(), 'Hello?', 'th-1', null, true, Main::get_settings(), 'No answer.' );
+		$stream->invoke( new Stream(), '', 'Hello?', 'th-1', null, true, Main::get_settings(), 'No answer.' );
 
 		ob_end_clean();
 
