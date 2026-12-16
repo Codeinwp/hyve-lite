@@ -281,6 +281,26 @@ class OpenAI {
 	public const REWRITE_MAX_TOKENS = 400;
 
 	/**
+	 * Token limit ceiling for a rewrite: room for a message at the default
+	 * length cap. A longer message stops on length and is searched as sent.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var int
+	 */
+	public const REWRITE_TOKEN_CEILING = 4400;
+
+	/**
+	 * The shape of a chat run id: an OpenAI Response id, or a Connect run token.
+	 * A JSON Schema pattern, so the chat route can use it too.
+	 *
+	 * @since 2.1.0
+	 *
+	 * @var string
+	 */
+	public const RUN_ID_PATTERN = '^[A-Za-z0-9_-]{1,128}$';
+
+	/**
 	 * Instructions for the retrieval query rewrite. Mirrored by the platform's
 	 * OpenRouterQueryRewriter.
 	 *
@@ -726,8 +746,9 @@ PROMPT;
 		$model = (string) apply_filters( 'hyve_retrieval_rewrite_model', self::REWRITE_MODEL );
 
 		// A long message comes back at its own length plus the resolved
-		// subject; one token per character covers it in any script.
-		$max_tokens = self::REWRITE_MAX_TOKENS + mb_strlen( trim( $message ) );
+		// subject; one token per character covers it in any script, up to
+		// the ceiling.
+		$max_tokens = min( self::REWRITE_MAX_TOKENS + mb_strlen( trim( $message ) ), self::REWRITE_TOKEN_CEILING );
 		$response   = $this->request_rewrite( $model, $input, $max_tokens );
 
 		// A project or key can be barred from the rewrite model while the chat
@@ -1255,10 +1276,13 @@ PROMPT;
 	}
 
 	/**
-	 * Limit provider-generated reply markup to the HTML WordPress permits in posts.
+	 * Limit reply markup to the formatting tags a chat bubble needs.
 	 *
-	 * Model instructions are not an output-safety boundary. Every live reply is
-	 * normalized here before it reaches an HTML-rendering browser sink.
+	 * Model instructions are not an output-safety boundary: text in the context
+	 * or the visitor's message can steer the model. Every reply is normalized
+	 * here before it reaches an HTML-rendering browser sink, including the
+	 * Messages screen in wp-admin, so no inline style, no class but the
+	 * source-link ones, and no image that loads from another host.
 	 *
 	 * A "<" that cannot open a tag is escaped first: browsers show it as text,
 	 * but kses would read it as a tag and drop the words that follow.
@@ -1268,7 +1292,148 @@ PROMPT;
 	 * @return string
 	 */
 	public static function sanitize_chat_response( $response ) {
-		return wp_kses_post( (string) preg_replace( '/<(?![a-zA-Z\/!?])/', '&lt;', $response ) );
+		$html = wp_kses( (string) preg_replace( '/<(?![a-zA-Z\/!?])/', '&lt;', $response ), self::reply_allowed_html() );
+
+		// kses ends every tag at its first ">", so this matches whole tags.
+		return (string) preg_replace_callback( '/<img\b[^>]*>/i', [ __CLASS__, 'filter_reply_image' ], $html );
+	}
+
+	/**
+	 * The tags and attributes a reply may carry. A class is kept only when it
+	 * is one of the source-link names (wp-admin has fixed-position classes).
+	 *
+	 * @return array<string, array<string, true|array{values: array<int, string>}>>
+	 */
+	private static function reply_allowed_html() {
+		$tags  = array_fill_keys( [ 'h2', 'h3', 'h4', 'p', 'br', 'strong', 'b', 'em', 'i', 'ul', 'ol', 'li', 'pre', 'code', 'blockquote', 'table', 'thead', 'tbody', 'tr', 'th', 'td' ], [] );
+		$class = [ 'values' => [ 'hyve-source', 'hyve-source__intro', 'hyve-source__link', 'hyve-source__label' ] ];
+
+		$tags['a']    = array_merge( array_fill_keys( [ 'href', 'title', 'target', 'rel', 'aria-label' ], true ), [ 'class' => $class ] );
+		$tags['img']  = array_fill_keys( [ 'src', 'alt', 'title', 'width', 'height' ], true );
+		$tags['div']  = [ 'class' => $class ];
+		$tags['span'] = [ 'class' => $class ];
+
+		return $tags;
+	}
+
+	/**
+	 * Keep an image only when it loads from the site itself.
+	 *
+	 * @param array<int, string> $matches The matched img tag.
+	 *
+	 * @return string
+	 */
+	private static function filter_reply_image( $matches ) {
+		$tag = new \WP_HTML_Tag_Processor( $matches[0] );
+		$src = $tag->next_tag() ? $tag->get_attribute( 'src' ) : null;
+
+		return is_string( $src ) && self::is_site_media_url( $src ) ? $matches[0] : '';
+	}
+
+	/**
+	 * Whether an image URL loads from the site itself.
+	 *
+	 * The URL is read the way a browser reads it: tabs and newlines removed,
+	 * backslashes as slashes. A relative path is the site's own; anything with
+	 * a scheme or "//" must name an allowed host.
+	 *
+	 * @param string $url The decoded src value.
+	 *
+	 * @return bool
+	 */
+	private static function is_site_media_url( $url ) {
+		$url = str_replace( [ "\t", "\n", "\r", '\\' ], [ '', '', '', '/' ], $url );
+		$url = trim( $url, "\x00..\x20" );
+
+		if ( '' === $url ) {
+			return false;
+		}
+
+		if ( 0 === strpos( $url, '//' ) ) {
+			$url = 'https:' . $url;
+		} elseif ( 1 !== preg_match( '/^[a-z][a-z0-9+.\-]*:/i', $url ) ) {
+			return true;
+		}
+
+		$host = wp_parse_url( $url, PHP_URL_HOST );
+		$port = wp_parse_url( $url, PHP_URL_PORT );
+
+		if ( ! is_string( $host ) || ! in_array( self::normalize_host( $host ), self::media_hosts(), true ) ) {
+			return false;
+		}
+
+		// Another port on the same host is another server.
+		return null === $port || in_array( $port, self::media_ports(), true );
+	}
+
+	/**
+	 * The site's own URLs: home, WordPress and uploads.
+	 *
+	 * @return array<int, string>
+	 */
+	private static function site_urls() {
+		return [ home_url(), site_url(), wp_get_upload_dir()['baseurl'] ];
+	}
+
+	/**
+	 * The ports reply images may load from: the defaults and the site's own.
+	 *
+	 * @return array<int, int>
+	 */
+	private static function media_ports() {
+		$ports = [ 80, 443 ];
+
+		foreach ( self::site_urls() as $site_url ) {
+			$port = wp_parse_url( $site_url, PHP_URL_PORT );
+
+			if ( is_int( $port ) ) {
+				$ports[] = $port;
+			}
+		}
+
+		return $ports;
+	}
+
+	/**
+	 * The hosts reply images may load from: the site's own and its uploads.
+	 *
+	 * @return array<int, string>
+	 */
+	private static function media_hosts() {
+		$hosts = [];
+
+		foreach ( self::site_urls() as $site_url ) {
+			$host = wp_parse_url( $site_url, PHP_URL_HOST );
+
+			if ( is_string( $host ) ) {
+				$hosts[] = $host;
+			}
+		}
+
+		/**
+		 * Filters the hosts images in chat replies may load from.
+		 *
+		 * An image on any other host, or on a port other than the default or
+		 * the site's own, is removed from the reply, so it can't send the
+		 * visitor's question off-site. Add a CDN or offloaded-media host here
+		 * when replies show images from it.
+		 *
+		 * @param array<int, string> $hosts Host names, e.g. `cdn.example.com`.
+		 */
+		$hosts = apply_filters( 'hyve_chat_media_allowed_hosts', $hosts );
+
+		return array_values( array_map( [ __CLASS__, 'normalize_host' ], array_filter( (array) $hosts, 'is_string' ) ) );
+	}
+
+	/**
+	 * Lowercase a host name and drop a trailing dot.
+	 *
+	 * @param string $host Host name.
+	 *
+	 * @return string
+	 */
+	private static function normalize_host( $host ) {
+		return rtrim( strtolower( $host ), '.' );
 	}
 
 	/**
@@ -1279,13 +1444,22 @@ PROMPT;
 	 * @return mixed
 	 */
 	public function get_response( $response_id ) {
+		// The id is a path segment: anything else could reach other API paths with the site's key.
+		if ( 1 !== preg_match( '/' . self::RUN_ID_PATTERN . '/D', $response_id ) ) {
+			return new \WP_Error( 'unknown_error', __( 'An error occurred while getting the messages.', 'hyve-lite' ) );
+		}
+
 		$response = $this->request( 'responses/' . $response_id, [], 'GET' );
 
 		if ( is_wp_error( $response ) ) {
 			return $response;
 		}
 
-		if ( ! isset( $response->id ) || ( isset( $response->error ) && ( is_object( $response->error ) || $response->error ) ) ) {
+		if (
+			! isset( $response->id ) ||
+			( isset( $response->object ) && 'response' !== $response->object ) ||
+			( isset( $response->error ) && ( is_object( $response->error ) || $response->error ) )
+		) {
 			return new \WP_Error( 'unknown_error', __( 'An error occurred while getting the messages.', 'hyve-lite' ) );
 		}
 
@@ -1298,6 +1472,7 @@ PROMPT;
 	 * Uses a raw cURL request because `wp_remote_*` cannot read the response
 	 * body incrementally. Each text delta is passed to `$on_delta` as it
 	 * arrives; the fully assembled text and response id are returned at the end.
+	 * A reply cut off before `response.completed` is an error.
 	 *
 	 * @param array<array<string, mixed>> $items        Input items.
 	 * @param string                      $conversation Conversation id.
@@ -1329,8 +1504,9 @@ PROMPT;
 		$stream_err  = null;
 		$tool_calls  = [];
 		$usage       = null;
+		$complete    = false;
 
-		$write = function ( $ch, $chunk ) use ( &$sse_buffer, &$assembled, &$response_id, &$stream_err, &$tool_calls, &$usage, $on_delta ) {
+		$write = function ( $ch, $chunk ) use ( &$sse_buffer, &$assembled, &$response_id, &$stream_err, &$tool_calls, &$usage, &$complete, $on_delta ) {
 			$sse_buffer .= $chunk;
 
 			while ( false !== ( $pos = strpos( $sse_buffer, "\n\n" ) ) ) {
@@ -1373,6 +1549,10 @@ PROMPT;
 					$usage = $event->response->usage;
 				}
 
+				if ( 'response.completed' === $event->type ) {
+					$complete = true;
+				}
+
 				if ( 'response.output_text.delta' === $event->type && isset( $event->delta ) && is_string( $event->delta ) ) {
 					$assembled .= $event->delta;
 					call_user_func( $on_delta, $event->delta );
@@ -1396,10 +1576,8 @@ PROMPT;
 				}
 			}
 
-			if ( function_exists( 'connection_aborted' ) && connection_aborted() ) {
-				return 0;
-			}
-
+			// Read to the end even when the visitor disconnected: the stream owns
+			// the turn, and a waiting poll fallback is served its full reply.
 			return strlen( $chunk );
 		};
 
@@ -1440,8 +1618,10 @@ PROMPT;
 			return new \WP_Error( 'stream_http_error', sprintf( 'HTTP %d', $code ) );
 		}
 
-		if ( false === $ok && '' === $assembled && ! ( function_exists( 'connection_aborted' ) && connection_aborted() ) ) {
-			return new \WP_Error( 'stream_failed', $err ? $err : __( 'The response could not be streamed. Please try again.', 'hyve-lite' ) );
+		// Cut off by the timeout or ended incomplete: the poll fallback retries
+		// the turn rather than keeping part of a reply.
+		if ( false === $ok || ! $complete ) {
+			return new \WP_Error( '' === $assembled ? 'stream_failed' : 'stream_incomplete', $err ? $err : __( 'The response could not be streamed. Please try again.', 'hyve-lite' ) );
 		}
 
 		return [

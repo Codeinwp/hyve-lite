@@ -288,6 +288,46 @@ test.describe( 'Settings', () => {
 		);
 	} );
 
+	test( 'qdrant: an endpoint beyond scheme, host and port is refused', async ( {
+		page,
+		admin,
+	} ) => {
+		await admin.visitAdminPage( `${ HYVE_ADMIN }&nav=settings&sub=qdrant` );
+
+		await page.getByLabel( 'Qdrant API key' ).fill( 'dummy-qdrant-key' );
+		// A trailing `?` used to move the appended :6333 into the query.
+		await page
+			.getByLabel( 'Qdrant endpoint' )
+			.fill( 'http://127.0.0.1:8089/?' );
+		await page
+			.getByRole( 'button', { name: 'Connect', exact: true } )
+			.click();
+
+		await expect( page.getByTestId( 'snackbar' ) ).toContainText(
+			'only a scheme, host and optional port'
+		);
+		await expect( page.getByText( 'Not connected' ) ).toBeVisible();
+	} );
+
+	test( 'qdrant: a failed connection shows a fixed message', async ( {
+		page,
+		admin,
+	} ) => {
+		await admin.visitAdminPage( `${ HYVE_ADMIN }&nav=settings&sub=qdrant` );
+
+		await page.getByLabel( 'Qdrant API key' ).fill( 'dummy-qdrant-key' );
+		// Nothing listens on port 9 in the container.
+		await page.getByLabel( 'Qdrant endpoint' ).fill( 'http://127.0.0.1:9' );
+		await page
+			.getByRole( 'button', { name: 'Connect', exact: true } )
+			.click();
+
+		await expect( page.getByTestId( 'snackbar' ) ).toHaveText(
+			'Hyve could not connect to Qdrant.'
+		);
+		await expect( page.getByText( 'Not connected' ) ).toBeVisible();
+	} );
+
 	test( 'qdrant: failed disconnect offers an explicit local exit', async ( {
 		page,
 		admin,
@@ -324,7 +364,7 @@ test.describe( 'Settings', () => {
 			.getByRole( 'button', { name: 'Disconnect', exact: true } )
 			.click();
 		await expect(
-			modal.getByText( /Data will remain in your Qdrant cluster/ )
+			modal.getByText( /Data for this site stays in your Qdrant cluster/ )
 		).toBeVisible();
 		await modal
 			.getByRole( 'button', { name: 'Disconnect locally' } )

@@ -60,6 +60,14 @@ class Main {
 		add_filter( 'user_has_cap', [ $this, 'grant_message_capabilities' ] );
 		add_action( 'save_post', [ $this, 'update_meta' ], 10, 3 );
 		add_action( 'before_delete_post', [ $this, 'delete_post' ] );
+		// Deleting an attachment permanently skips before_delete_post.
+		add_action( 'delete_attachment', [ $this, 'delete_post' ] );
+		add_action( 'transition_post_status', [ $this, 'update_status' ], 10, 3 );
+		// Attachments get no status transition; trash and untrash still fire these.
+		add_action( 'trashed_post', [ $this, 'update_attachment_status' ] );
+		add_action( 'untrashed_post', [ $this, 'update_attachment_status' ] );
+		add_action( DB_Table::WITHDRAW_HOOK, [ $this->table, 'withdraw_unpublished_sources' ] );
+		add_action( DB_Table::CONNECT_WIPE_HOOK, [ $this->table, 'connect_run_wipe' ] );
 		add_action( DB_Table::CONNECT_SYNC_HOOK, [ $this->table, 'connect_run_sync' ] );
 		add_action( DB_Table::CONNECT_DELETE_HOOK, [ $this->table, 'connect_run_deletes' ] );
 		add_action( DB_Table::CONNECT_RESUME_HOOK, [ $this->table, 'connect_maybe_resume_blocked' ] );
@@ -400,6 +408,7 @@ class Main {
 						'aiMode'            => Hyve_Connect::get_mode(),
 						'connect'           => Hyve_Connect::is_active() ? Hyve_Connect::instance()->stats() : null,
 						'connectSync'       => Hyve_Connect::is_active() ? $this->table->connect_sync_status() : null,
+						'hostedWipePending' => $this->table->connect_wipe_pending(),
 						'isQdrantActive'    => Qdrant_API::is_active(),
 						'assets'            => [
 							'images' => HYVE_LITE_URL . 'assets/images/',
@@ -622,12 +631,21 @@ class Main {
 					return $settings;
 				}
 
-				$settings['welcome_message'] = __( 'Hello! How can I help you today?', 'hyve-lite' );
-				$settings['default_message'] = __( 'Sorry, I\'m not able to help with that.', 'hyve-lite' );
-
-				return $settings;
+				return array_merge( $settings, self::get_default_labels() );
 			}
 		);
+	}
+
+	/**
+	 * Default chat texts, which the dashboard saves when they are left alone.
+	 *
+	 * @return array{welcome_message: string, default_message: string}
+	 */
+	public static function get_default_labels() {
+		return [
+			'welcome_message' => __( 'Hello! How can I help you today?', 'hyve-lite' ),
+			'default_message' => __( 'Sorry, I\'m not able to help with that.', 'hyve-lite' ),
+		];
 	}
 
 	/**
@@ -794,6 +812,7 @@ class Main {
 				'soundEnabled'  => boolval( $settings['sound_enabled'] ?? true ),
 				'showTimestamp' => boolval( $settings['show_timestamp'] ?? true ),
 				'chatPosition'  => 'left' === ( $settings['chat_position'] ?? 'right' ) ? 'left' : 'right',
+				'messageLimit'  => API::max_message_length(),
 				'privacyNotice' => [
 					'enabled' => boolval( $settings['privacy_notice_enabled'] ?? false ),
 					/**
@@ -1007,10 +1026,12 @@ class Main {
 		$action = 'add';
 		$class  = '';
 
-		if ( get_post_meta( $post->ID, '_hyve_added', true ) ) {
+		if ( get_post_meta( $post->ID, '_hyve_added', true ) || get_post_meta( $post->ID, '_hyve_withdrawn', true ) ) {
 			$label  = __( 'Remove from Hyve', 'hyve-lite' );
 			$action = 'delete';
 			$class  = 'button-link-delete';
+		} elseif ( ! DB_Table::is_indexable_status( $post->post_status ) ) {
+			return $actions;
 		}
 
 		$actions['add_to_hyve_knowledge_base'] = '<button type="button" data-action="' . $action . '" data-post-id="' . $post->ID . '" class="hyve-row-action-btn button-link ' . $class . '" aria-expanded="false">' . $label . '</button>';
@@ -1155,7 +1176,7 @@ class Main {
 		// The edited-since-indexing flag is for site content edited by
 		// people. Non-viewable types are the ingest pipeline's own entries
 		// (crawled pages, documents, custom data); it re-indexes them itself,
-		// and the update cron could never see them to clear the flag.
+		// and the update cron skips `hyve_docs`, so the flag would never clear.
 		if ( ! is_post_type_viewable( $post->post_type ) ) {
 			return;
 		}
@@ -1169,6 +1190,70 @@ class Main {
 		delete_post_meta( $post_id, '_hyve_moderation_review' );
 
 		wp_schedule_single_event( time(), 'hyve_update_posts' );
+	}
+
+	/**
+	 * Withdraw an indexed post that stops being published or private, and
+	 * index it again when it is published again. Runs before save_post, for
+	 * every path that changes the status (Quick Edit and bulk edit included).
+	 *
+	 * @param string   $new_status New post status.
+	 * @param string   $old_status Previous post status.
+	 * @param \WP_Post $post       Post object.
+	 *
+	 * @return void
+	 */
+	public function update_status( $new_status, $old_status, $post ) {
+		if ( DB_Table::tracks_status( $post->post_type ) ) {
+			$this->sync_source_status( $post->ID );
+		}
+	}
+
+	/**
+	 * Withdraw or restore an attachment moved to or out of the trash.
+	 *
+	 * @param int $post_id Post ID.
+	 *
+	 * @return void
+	 */
+	public function update_attachment_status( $post_id ) {
+		if ( 'attachment' === get_post_type( $post_id ) ) {
+			$this->sync_source_status( (int) $post_id );
+		}
+	}
+
+	/**
+	 * Withdraw or restore a source to match its stored status.
+	 *
+	 * @param int $post_id Post ID.
+	 *
+	 * @return void
+	 */
+	private function sync_source_status( $post_id ) {
+		$added     = get_post_meta( $post_id, '_hyve_added', true );
+		$withdrawn = get_post_meta( $post_id, '_hyve_withdrawn', true );
+
+		if ( ! $added && ! $withdrawn ) {
+			return;
+		}
+
+		// Follow the stored status, not the event's: the hooks of two quick
+		// changes in separate requests can run out of order.
+		if ( DB_Table::source_is_public( $post_id ) ) {
+			if ( $withdrawn ) {
+				$this->table->restore_source( $post_id );
+			}
+			return;
+		}
+
+		if ( $added ) {
+			$this->table->withdraw_sources( [ $post_id ] );
+
+			// Published again meanwhile: its hook ran before the marker existed.
+			if ( DB_Table::source_is_public( $post_id ) ) {
+				$this->table->restore_source( $post_id );
+			}
+		}
 	}
 
 	/**
@@ -1487,6 +1572,64 @@ class Main {
 	}
 
 	/**
+	 * Settings reported in usage data with their values: enums, numbers and
+	 * toggles only, Lite's and Pro's. Anything not listed stays on the site.
+	 *
+	 * @var list<string>
+	 */
+	const USAGE_SETTINGS = [
+		'ai_mode',
+		'chat_model',
+		'similarity_score_threshold',
+		'post_row_addon_enabled',
+		'sound_enabled',
+		'show_timestamp',
+		'privacy_notice_enabled',
+		'chat_position',
+		'show_source_link',
+		'display_mode',
+		'telemetry_enabled',
+		'follow_up_questions',
+		'page_context_enabled',
+		'proactive_trigger',
+		'proactive_delay',
+		'proactive_scroll_depth',
+		'lead_capture_enabled',
+		'lead_trigger_pre_chat',
+		'lead_trigger_unanswered',
+		'lead_trigger_contact_request',
+		'lead_pre_chat_required',
+		'skills_enabled',
+	];
+
+	/**
+	 * Settings reported only as "yes"/"no" (set and changed from the default):
+	 * secrets, URLs, free text and customizations.
+	 *
+	 * @var list<string>
+	 */
+	const USAGE_FLAG_SETTINGS = [
+		'api_key',
+		'qdrant_api_key',
+		'webhook_url',
+		'system_prompt',
+		'welcome_message',
+		'default_message',
+		'display_rules',
+		'chat_name',
+		'proactive_message',
+		'lead_form_heading',
+		'lead_offer_text',
+		'lead_thanks_text',
+		'lead_already_text',
+		'lead_form_fields',
+		'predefined_questions',
+		'chat_icon',
+		'colors',
+		'skills_allowed',
+	];
+
+	/**
 	 * Get the plugin usage.
 	 *
 	 * @param mixed $data The data.
@@ -1494,25 +1637,54 @@ class Main {
 	 * @return mixed The plugin data.
 	 */
 	public function plugin_usage( $data ) {
-
 		$settings = $this->get_settings();
+		$usage    = array_intersect_key( $settings, array_flip( self::USAGE_SETTINGS ) );
+		$flagged  = array_intersect_key( $settings, array_flip( self::USAGE_FLAG_SETTINGS ) );
+		$changed  = self::changed_from_defaults( array_filter( $flagged ) );
 
-		$settings['api_key']        = ! empty( $settings['api_key'] ) ? 'yes' : 'no';
-		$settings['qdrant_api_key'] = ! empty( $settings['qdrant_api_key'] ) ? 'yes' : 'no';
-
-		if ( isset( $settings['qdrant_endpoint'] ) ) {
-			unset( $settings['qdrant_endpoint'] );
-		}
-
-		// We no longer use assistant_id but in case the setting exists,
-		// it is private and we omit it from the usage data.
-		if ( isset( $settings['assistant_id'] ) ) {
-			unset( $settings['assistant_id'] );
-		}
-
-		$data['settings'] = $settings;
+		$data['settings'] = array_merge(
+			$usage,
+			array_fill_keys( array_keys( $flagged ), 'no' ),
+			array_fill_keys( array_keys( $changed ), 'yes' )
+		);
 		$data['stats']    = $this->get_stats();
 
 		return $data;
+	}
+
+	/**
+	 * Drop the values equal to their default in any installed language: the
+	 * dashboard saves default texts in the admin's language, which can differ
+	 * from the one this runs in.
+	 *
+	 * @param array<string, mixed> $values Setting values.
+	 *
+	 * @return array<string, mixed> The values that differ from every default.
+	 */
+	private static function changed_from_defaults( $values ) {
+		$locales = array_unique( array_merge( [ determine_locale(), 'en_US' ], get_available_languages() ) );
+
+		foreach ( $locales as $locale ) {
+			if ( empty( $values ) ) {
+				break;
+			}
+
+			$switched = switch_to_locale( $locale );
+			$defaults = array_merge( self::get_default_settings(), self::get_default_labels() );
+
+			if ( $switched ) {
+				restore_previous_locale();
+			}
+
+			$values = array_filter(
+				$values,
+				function ( $value, $key ) use ( $defaults ) {
+					return ! array_key_exists( $key, $defaults ) || $value !== $defaults[ $key ];
+				},
+				ARRAY_FILTER_USE_BOTH
+			);
+		}
+
+		return $values;
 	}
 }

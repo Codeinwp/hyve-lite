@@ -74,10 +74,23 @@ register_activation_hook(
 	}
 );
 
+// WP-CLI has no dashboard to land on. WP-CLI 3 runs commands such as
+// `plugin activate` as an admin request, where redirecting would exit the
+// command before it runs, so an activation made from it, Lite's or Pro's
+// (which sets the same transient), leaves no redirect behind.
+add_action(
+	'activated_plugin',
+	function () {
+		if ( defined( 'WP_CLI' ) && WP_CLI ) {
+			delete_transient( 'hyve_lite_activation_redirect' );
+		}
+	}
+);
+
 add_action(
 	'admin_init',
 	function () {
-		if ( ! get_transient( 'hyve_lite_activation_redirect' ) ) {
+		if ( ( defined( 'WP_CLI' ) && WP_CLI ) || ! get_transient( 'hyve_lite_activation_redirect' ) ) {
 			return;
 		}
 

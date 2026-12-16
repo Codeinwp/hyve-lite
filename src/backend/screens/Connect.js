@@ -100,13 +100,24 @@ export const ConnectPanel = () => {
 		select( 'hyve' ).getTotalChunks()
 	);
 
-	const { setSetting, setAiMode, setConnect, setConnectSync } =
-		useDispatch( 'hyve' );
+	const {
+		setSetting,
+		setAiMode,
+		setConnect,
+		setConnectSync,
+		setHostedWipePending,
+	} = useDispatch( 'hyve' );
 	const { createNotice } = useDispatch( 'core/notices' );
 
 	const [ isBusy, setBusy ] = useState( false );
 	const [ isConfirmOpen, setConfirmOpen ] = useState( false );
 	const [ disconnectMode, setDisconnectMode ] = useState( 'import' );
+	// A disconnect that could not delete the hosted copy; cleared once Hyve
+	// Connect is turned on again (which deletes it first) or on reload after
+	// the background retry did.
+	const isWipePending = useSelect( ( select ) =>
+		select( 'hyve' ).isHostedWipePending()
+	);
 
 	// Pull the latest Connect stats and mirror them into the store.
 	const refreshConnectStats = useCallback( async () => {
@@ -156,6 +167,7 @@ export const ConnectPanel = () => {
 
 			setSetting( 'ai_mode', 'hyve_connect' );
 			setAiMode( 'hyve_connect' );
+			setHostedWipePending( false );
 
 			await refreshConnectStats();
 
@@ -199,8 +211,11 @@ export const ConnectPanel = () => {
 			setConnectSync( null );
 			setConfirmOpen( false );
 
-			// Unreachable, but we still left Connect; warn the user.
-			if ( response.warning ) {
+			// Left Connect, but the hosted copy is still there: the notice on
+			// this screen says so until it is deleted.
+			if ( response.wipePending ) {
+				setHostedWipePending( true );
+			} else if ( response.warning ) {
 				createNotice( 'warning', response.warning, {
 					type: 'snackbar',
 					isDismissible: true,
@@ -622,6 +637,25 @@ export const ConnectPanel = () => {
 				<Chip tone="muted">{ __( 'Not connected', 'hyve-lite' ) }</Chip>
 			}
 		>
+			{ isWipePending && (
+				<div
+					className="hyve-next-notice is-warn is-flush"
+					role="status"
+				>
+					<div className="hyve-next-notice__body">
+						<strong>
+							{ __(
+								"Your hosted knowledge base isn't deleted yet.",
+								'hyve-lite'
+							) }
+						</strong>{ ' ' }
+						{ __(
+							"Hyve Connect couldn't be reached when you disconnected. Hyve keeps trying and deletes it as soon as Hyve Connect is reachable, or before Hyve Connect is turned on again.",
+							'hyve-lite'
+						) }
+					</div>
+				</div>
+			) }
 			{ isQdrantActive ? (
 				<div className="hyve-next-notice is-warn is-flush">
 					<div className="hyve-next-notice__body">

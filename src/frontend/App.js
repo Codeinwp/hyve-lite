@@ -10,9 +10,13 @@ import { addQueryArgs } from '@wordpress/url';
 const pingAudio = new Audio( window.hyveClient.audio.ping );
 const { strings } = window.hyveClient;
 
-// Replies stored under the legacy key predate server-side sanitizing, so they are dropped, not restored.
-const CHAT_STORAGE_KEY = 'hyve-chat-v2';
-const LEGACY_CHAT_STORAGE_KEY = 'hyve-chat';
+// Replies stored under a legacy key predate the current reply markup policy
+// (or any server-side sanitizing), so they are dropped, not restored.
+const CHAT_STORAGE_KEY = 'hyve-chat-v3';
+const LEGACY_CHAT_STORAGE_KEYS = [ 'hyve-chat', 'hyve-chat-v2' ];
+
+// Error codes whose server message is shown to the visitor as is.
+const SERVER_MESSAGE_CODES = [ 'rate_limited', 'kb_empty', 'message_too_long' ];
 
 // Default assistant avatar, reused by the header and the live preview refresh.
 const ROBOT_AVATAR_SVG =
@@ -123,6 +127,8 @@ class App {
 		this.threadID = null;
 		this.runID = null;
 		this.recordID = null;
+		this.streamToken = null;
+		this.streamRetried = false;
 		this.isMenuOpen = false;
 		this.isInline = false;
 		this.teaserTimeout = null;
@@ -158,7 +164,9 @@ class App {
 			return;
 		}
 
-		window.localStorage.removeItem( LEGACY_CHAT_STORAGE_KEY );
+		LEGACY_CHAT_STORAGE_KEYS.forEach( ( key ) =>
+			window.localStorage.removeItem( key )
+		);
 
 		const storageData = window.localStorage.getItem( CHAT_STORAGE_KEY );
 
@@ -377,6 +385,20 @@ class App {
 				),
 			} );
 
+			// The stream this fallback waited for failed: send the turn again
+			// with its token, which the server answers once on the same record.
+			if (
+				'stream_failed' === response.code &&
+				this.streamToken &&
+				! this.streamRetried
+			) {
+				this.streamRetried = true;
+				this.removeMessage( this.runID );
+				this.addPreloaderMessage( 'hyve-preloader' );
+				await this.backgroundRequest( message );
+				return;
+			}
+
 			if ( response.error ) {
 				this.add( strings.tryAgain, 'bot' );
 				this.removeMessage( this.runID );
@@ -398,6 +420,21 @@ class App {
 			this.removeMessage( this.runID );
 
 			if ( 'completed' === response.status ) {
+				// A stream's reply served to this fallback names the turn's thread.
+				if (
+					response.thread_id &&
+					response.thread_id !== this.threadID
+				) {
+					this.setThreadID( response.thread_id );
+				}
+
+				if (
+					undefined !== response.record_id &&
+					response.record_id !== this.recordID
+				) {
+					this.setRecordID( response.record_id );
+				}
+
 				// Rich display (product results / choices), mirroring the stream
 				// flow, rendered under the reply and stored with it for history.
 				this.add(
@@ -428,6 +465,8 @@ class App {
 	async sendRequest( message ) {
 		this.setLoading( true );
 		this.addPreloaderMessage( 'hyve-preloader' );
+		this.streamToken = null;
+		this.streamRetried = false;
 
 		// Try real streaming first; fall back to the poll flow when the host
 		// buffers the response or streaming isn't available.
@@ -568,9 +607,9 @@ class App {
 				// A real content/server error (e.g. flagged) — not a transport
 				// problem, so surface it instead of falling back.
 				this.removeMessage( 'hyve-preloader' );
-				// The throttle and empty-KB messages arrive already translated.
+				// These messages arrive already translated.
 				this.add(
-					[ 'rate_limited', 'kb_empty' ].includes( setup.code )
+					SERVER_MESSAGE_CODES.includes( setup.code )
 						? setup.error
 						: strings.tryAgain,
 					'bot'
@@ -584,6 +623,8 @@ class App {
 			}
 
 			token = setup.stream_token;
+			// Sent with a poll fallback, so the turn is recorded once.
+			this.streamToken = token;
 
 			if ( setup.thread_id && setup.thread_id !== this.threadID ) {
 				this.setThreadID( setup.thread_id );
@@ -873,6 +914,9 @@ class App {
 						? { record_id: this.recordID }
 						: {} ),
 					...( this.isPreview() ? { is_test: true } : {} ),
+					...( this.streamToken
+						? { stream_token: this.streamToken }
+						: {} ),
 					...this.getPageContext(),
 				},
 			} );
@@ -884,10 +928,8 @@ class App {
 
 				if ( 'content_flagged' === response.code ) {
 					text = strings.flagged;
-				} else if (
-					[ 'rate_limited', 'kb_empty' ].includes( response.code )
-				) {
-					// The throttle and empty-KB messages arrive already translated.
+				} else if ( SERVER_MESSAGE_CODES.includes( response.code ) ) {
+					// These messages arrive already translated.
 					text = response.error;
 				}
 
@@ -1176,7 +1218,8 @@ class App {
 			const welcomeMessage = window.hyveClient.welcome;
 
 			setTimeout( () => {
-				this.add( welcomeMessage, 'bot' );
+				// A setting, not a reply: shown as text, never parsed as HTML.
+				this.add( this.sanitize( welcomeMessage ), 'bot' );
 				this.addSuggestions();
 				this.maybeShowPreChatGate();
 			}, 1000 );
@@ -2103,7 +2146,7 @@ class App {
 		// Add welcome message if configured
 		if ( window.hyveClient.welcome && '' !== window.hyveClient.welcome ) {
 			setTimeout( () => {
-				this.add( window.hyveClient.welcome, 'bot' );
+				this.add( this.sanitize( window.hyveClient.welcome ), 'bot' );
 				this.addSuggestions();
 				this.maybeShowPreChatGate();
 			}, 500 );
@@ -2879,11 +2922,16 @@ class App {
 			className: 'hyve-write',
 		} );
 
+		// Localized as a string, and absent from pages cached before the limit
+		// existed; the server enforces it either way.
+		const messageLimit = Number( window.hyveClient.messageLimit );
+
 		const chatInputText = this.createElement( 'input', {
 			className: 'hyve-input-text',
 			type: 'text',
 			id: 'hyve-text-input',
 			placeholder: strings.reply,
+			...( 0 < messageLimit ? { maxLength: messageLimit } : {} ),
 		} );
 
 		const chatSendButton = this.createElement(

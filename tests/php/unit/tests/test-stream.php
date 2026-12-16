@@ -110,9 +110,20 @@ class Test_Stream extends WP_UnitTestCase {
 		add_filter(
 			'hyve_chat_reply_data',
 			function ( $data ) {
-				$data['message'] .= '<img src="x" onerror="alert(1)">';
+				$data['message'] .= '<img src="x" onerror="alert(1)"><img src="https://attacker.invalid/p.png"><a href="https://attacker.invalid/c" style="position:fixed">c</a>';
 				return $data;
 			}
+		);
+
+		set_transient(
+			'hyve_run_resp_test',
+			[
+				'thread_id' => 'conv_local',
+				'record_id' => null,
+				'message'   => 'Hi',
+				'is_test'   => true,
+			],
+			HOUR_IN_SECONDS
 		);
 
 		$request = new WP_REST_Request( 'GET', '/hyve/v1/chat' );
@@ -123,7 +134,7 @@ class Test_Stream extends WP_UnitTestCase {
 		$message = rest_ensure_response( API::instance()->get_chat( $request ) )->get_data()['message'];
 		$instance->setValue( null, null );
 
-		$this->assertSame( '<p>Hi</p><img src="x">', $message );
+		$this->assertSame( '<p>Hi</p><img src="x"><a href="https://attacker.invalid/c">c</a>', $message );
 	}
 
 	/**

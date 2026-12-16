@@ -6,6 +6,7 @@
  */
 
 use ThemeIsle\HyveLite\API;
+use ThemeIsle\HyveLite\Hyve_Connect;
 use ThemeIsle\HyveLite\Main;
 
 /**
@@ -95,6 +96,29 @@ class Test_Settings_Save extends WP_UnitTestCase {
 
 		$this->assertArrayHasKey( 'success', $response );
 		$this->assertArrayNotHasKey( 'warning', $response );
+		$this->assertSame( 'Hello there', Main::get_settings()['welcome_message'] );
+	}
+
+	/**
+	 * A site in Connect mode through the settings defaults, with no stored
+	 * mode, still saves: nothing turned Connect off.
+	 */
+	public function test_connect_mode_from_the_defaults_saves() {
+		$defaults = static function ( $settings ) {
+			$settings['ai_mode'] = Hyve_Connect::MODE_CONNECT;
+			return $settings;
+		};
+		add_filter( 'hyve_default_settings', $defaults );
+
+		try {
+			$response = (array) API::instance()->update_settings(
+				$this->request( [ 'welcome_message' => 'Hello there' ] )
+			)->get_data();
+		} finally {
+			remove_filter( 'hyve_default_settings', $defaults );
+		}
+
+		$this->assertArrayNotHasKey( 'error', $response );
 		$this->assertSame( 'Hello there', Main::get_settings()['welcome_message'] );
 	}
 }

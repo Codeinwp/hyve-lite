@@ -56,6 +56,24 @@ class Test_Context_Window extends WP_UnitTestCase {
 	}
 
 	/**
+	 * Mark `resp_1` as a run the site created for `conv_1`, as send_chat does.
+	 *
+	 * @param int $record_id The thread post ID.
+	 */
+	private function seed_pending_run( int $record_id ): void {
+		set_transient(
+			'hyve_run_resp_1',
+			[
+				'thread_id' => 'conv_1',
+				'record_id' => $record_id,
+				'message'   => 'Hi',
+				'is_test'   => false,
+			],
+			HOUR_IN_SECONDS
+		);
+	}
+
+	/**
 	 * Answer every OpenAI request with the given body and record what was sent.
 	 *
 	 * @param array<string, mixed> $body The decoded response body.
@@ -142,6 +160,8 @@ class Test_Context_Window extends WP_UnitTestCase {
 			]
 		);
 
+		$this->seed_pending_run( $record_id );
+
 		$request = new WP_REST_Request( 'GET', '/hyve/v1/chat' );
 		$request->set_param( 'run_id', 'resp_1' );
 		$request->set_param( 'thread_id', 'conv_1' );
@@ -180,6 +200,8 @@ class Test_Context_Window extends WP_UnitTestCase {
 				'status' => 'in_progress',
 			]
 		);
+
+		$this->seed_pending_run( $record_id );
 
 		$request = new WP_REST_Request( 'GET', '/hyve/v1/chat' );
 		$request->set_param( 'run_id', 'resp_1' );

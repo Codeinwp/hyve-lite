@@ -1768,6 +1768,9 @@ p.hyve-next-notice__text {
 		background: var(--hyve-bubble-bg);
 		border-radius: 6px;
 		color: var(--hyve-bubble-color);
+		// Fixed-position reply markup is placed relative to the bubble, not the
+		// page. Layout (not paint) containment, so source tooltips aren't clipped.
+		contain: layout;
 		font-size: 13px;
 		overflow-wrap: anywhere;
 		padding: 9px 12px;

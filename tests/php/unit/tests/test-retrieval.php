@@ -42,6 +42,7 @@ class RetrievalTest extends WP_UnitTestCase {
 		remove_all_filters( 'hyve_retrieval_history_count' );
 		remove_all_filters( 'hyve_retrieval_query' );
 		remove_all_filters( 'pre_http_request' );
+		wp_set_current_user( 0 );
 		delete_option( 'hyve_qdrant_status' );
 		$this->set_qdrant_instance( null );
 
@@ -81,6 +82,20 @@ class RetrievalTest extends WP_UnitTestCase {
 	private function commit_seeds(): void {
 		global $wpdb;
 		$wpdb->query( 'COMMIT' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+	}
+
+	/**
+	 * Send a chat turn as an administrator: only admins (the dashboard
+	 * preview) get the assembled context back in `content`.
+	 *
+	 * @param WP_REST_Request $request Chat request.
+	 *
+	 * @return array<string, mixed>
+	 */
+	private function send_chat_as_admin( WP_REST_Request $request ): array {
+		wp_set_current_user( self::factory()->user->create( [ 'role' => 'administrator' ] ) );
+
+		return API::instance()->send_chat( $request )->get_data();
 	}
 
 	/**
@@ -447,6 +462,22 @@ class RetrievalTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * The rewrite's token limit stops at a fixed ceiling, however long the
+	 * follow-up: past it the rewrite stops on length and the message is
+	 * searched as sent.
+	 */
+	public function test_rewrite_token_limit_has_a_ceiling() {
+		$message   = str_repeat( '&amp; ', 4000 ) . 'Is it covered?';
+		$requests  = &$this->intercept_rewrite( 'Is the Zorblax7 compressor covered by the warranty?' );
+		$record_id = $this->seed_pickleball_thread();
+
+		$this->build_query( $message, $record_id );
+
+		$this->assertSame( \ThemeIsle\HyveLite\OpenAI::REWRITE_TOKEN_CEILING, $requests[0]['max_completion_tokens'] );
+		$this->assertSame( \ThemeIsle\HyveLite\OpenAI::REWRITE_MAX_TOKENS + API::MAX_MESSAGE_LENGTH, \ThemeIsle\HyveLite\OpenAI::REWRITE_TOKEN_CEILING );
+	}
+
+	/**
 	 * A message past the long-message character threshold keeps its own
 	 * wording ahead of the rewrite, even without spaces, and the threshold
 	 * is exclusive: 300 characters is short, 301 is long.
@@ -517,7 +548,7 @@ class RetrievalTest extends WP_UnitTestCase {
 		$request->set_param( 'record_id', $record_id );
 		$request->set_param( 'thread_id', 'conv_q1' );
 
-		$response = API::instance()->send_chat( $request )->get_data();
+		$response = $this->send_chat_as_admin( $request );
 		$debug    = get_transient( 'hyve_debug_resp_rewrite' );
 		delete_transient( 'hyve_debug_resp_rewrite' );
 
@@ -1180,7 +1211,7 @@ class RetrievalTest extends WP_UnitTestCase {
 		$request->set_param( 'message', $message );
 		$request->set_param( 'thread_id', 'conv_local' );
 
-		$response = API::instance()->send_chat( $request )->get_data();
+		$response = $this->send_chat_as_admin( $request );
 
 		$this->assertArrayNotHasKey( 'error', $response );
 		$this->assertStringContainsString( $content, $response['content'] );
@@ -1228,7 +1259,7 @@ class RetrievalTest extends WP_UnitTestCase {
 		$request->set_param( 'message', 'Can I return an item?' );
 		$request->set_param( 'thread_id', 'conv_local' );
 
-		$response = API::instance()->send_chat( $request )->get_data();
+		$response = $this->send_chat_as_admin( $request );
 
 		$this->assertArrayNotHasKey( 'error', $response );
 		$this->assertStringContainsString( 'return any item', $response['content'] );
@@ -1279,6 +1310,7 @@ class RetrievalTest extends WP_UnitTestCase {
 	 */
 	public function test_qdrant_path_fuses_local_keyword_hits() {
 		update_option( 'hyve_qdrant_status', 'active' );
+		update_option( \ThemeIsle\HyveLite\Qdrant_API::SITE, \ThemeIsle\HyveLite\Qdrant_API::site_key() );
 
 		$id = $this->seed_text( 'Clan guide', 'ArtIsWar - cercato anche come Art Is War, ArtisWar o artiswar.', [ 0.0, 1.0, 0.0 ], 100, 4242 );
 		$this->table->update( $id, [ 'storage' => 'Qdrant' ] );
@@ -1450,7 +1482,7 @@ class RetrievalTest extends WP_UnitTestCase {
 		$request->set_param( 'record_id', $thread );
 		$request->set_param( 'thread_id', 'conv_local' );
 
-		$response = API::instance()->send_chat( $request )->get_data();
+		$response = $this->send_chat_as_admin( $request );
 
 		$this->assertArrayNotHasKey( 'error', $response );
 		$this->assertStringContainsString( 'Morpheus8 skin tightening', $response['content'] );

@@ -96,7 +96,7 @@ class ConnectChatTest extends WP_UnitTestCase {
 		add_filter(
 			'hyve_chat_reply_data',
 			function ( $data ) {
-				$data['message'] .= '<img src="x" onerror="alert(1)">';
+				$data['message'] .= '<img src="x" onerror="alert(1)"><img src="https://attacker.invalid/p.png"><a href="https://attacker.invalid/c" style="position:fixed">c</a>';
 				return $data;
 			}
 		);
@@ -112,6 +112,8 @@ class ConnectChatTest extends WP_UnitTestCase {
 
 		$this->assertStringContainsString( 'Hello there.', $message );
 		$this->assertStringNotContainsString( 'onerror', $message );
+		$this->assertStringNotContainsString( 'p.png', $message );
+		$this->assertStringNotContainsString( 'position', $message );
 	}
 
 	/**
@@ -150,6 +152,9 @@ class ConnectChatTest extends WP_UnitTestCase {
 		$send->set_param( 'page_url', home_url( '/rates/' ) );
 
 		$sent = API::instance()->send_chat( $send )->get_data();
+
+		// Only administrators get the chat context back, on every path.
+		$this->assertArrayNotHasKey( 'content', $sent );
 
 		$poll = new WP_REST_Request( 'GET', '/hyve/v1/chat' );
 		$poll->set_param( 'run_id', $sent['query_run'] );

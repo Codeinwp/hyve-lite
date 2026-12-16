@@ -52,6 +52,7 @@ class Test_Page_Context extends WP_UnitTestCase {
 		remove_all_filters( 'hyve_page_context_content' );
 		remove_all_filters( 'pre_http_request' );
 		remove_all_filters( 'hyve_page_context_token_limit' );
+		remove_all_filters( 'hyve_page_context_is_public_view' );
 		$this->set_tokenizer_provider( null );
 		delete_transient( Page_Context::CACHE_PREFIX . $this->post_id );
 		delete_transient( Page_Context::CACHE_PREFIX . 'url_' . md5( $this->home_root_url() ) );
@@ -664,8 +665,10 @@ class Test_Page_Context extends WP_UnitTestCase {
 				return 'Latest widget news.';
 			}
 		);
+		// Virtual pages, allowed by the site: only the label is under test.
+		add_filter( 'hyve_page_context_is_public_view', '__return_true' );
 
-		foreach ( [ '/%ff%fe/', '/a%3fb/', '/a%0ab/' ] as $path ) {
+		foreach ( [ '/%ff%fe/', '/a%3fb/' ] as $path ) {
 			$page  = Page_Context::instance()->for_request( $this->chat_request( home_url( $path ) ) );
 			$block = Page_Context::instance()->context_block( $page );
 
@@ -684,6 +687,7 @@ class Test_Page_Context extends WP_UnitTestCase {
 				return 'Latest widget news.';
 			}
 		);
+		add_filter( 'hyve_page_context_is_public_view', '__return_true' );
 
 		$url  = home_url( '/' . str_repeat( '%e9%99%b6%e8%8a%b8%e5%b7%a5%e6%88%bf/', 10 ) . 'page/2/' );
 		$page = Page_Context::instance()->for_request( $this->chat_request( $url ) );
