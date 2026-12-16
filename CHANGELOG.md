@@ -1,3 +1,22 @@
+##### [Version 2.0.6](https://github.com/Codeinwp/hyve-lite/compare/v2.0.5...v2.0.6) (2026-12-16)
+
+- Fixed reconnecting Qdrant showing deleted knowledge base content to visitors again.
+- Fixed page context exposing non-public site paths.
+- Fixed the Qdrant endpoint accepting internal addresses and showing server replies.
+- Fixed chat and deletes mixing knowledge bases on shared clusters.
+- Fixed the chat welcome message showing as text instead of active content.
+- Fixed chat replies loading images from outside hosts.
+- Fixed chat replies showing unsafe styling outside the message bubble.
+- Fixed anonymous comments on chat threads revealing visitor messages.
+- Fixed chat threads exposing visitor messages to unauthorized users.
+- Fixed chat refusing messages over 4000 characters with a clear error.
+- Fixed repeated chat replies from polling a finished run again.
+- Fixed chat polling to refuse invalid run identifiers before contacting OpenAI.
+- Fixed visitor chats with is_test going unrecorded.
+- Fixed unpublished posts staying in the knowledge base and chat.
+- Fixed removed content reappearing in hosted chat after reconnecting Hyve Connect.
+- Updated dependencies
+
 ##### [Version 2.0.5](https://github.com/Codeinwp/hyve-lite/compare/v2.0.4...v2.0.5) (2026-12-01)
 
 - Added search details to each replys trace in Hyve → Messages, showing whether the knowledge base lacked the answer or the search missed it.
